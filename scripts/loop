@@ -40,20 +40,9 @@ and does not double-append. New loops should print the receipt; stdout is
 the contract. A loop that prints nothing AND writes no fresh ledger row is
 `infra_error` — exit 0 is never evidence of a healthy tick.
 
-Usage:
-    loop tick <manifest> -- <cmd...>   Run one tick of the loop.
-    loop tick <manifest>               Use the manifest's own "command".
-    loop status <manifest...>          Print one JSON object per loop (JSONL).
-    loop validate <manifest-or-receipt...>
-                                       Structural check. A JSON object with
-                                       "outcome" and no schema_version is a
-                                       receipt; anything else is a manifest.
-
-Exit codes (tick): 0 healthy tick (any outcome except infra_error); 6 a
-`requires` binary is missing (nothing ran); 5 infra_error (missing/invalid
-receipt, nonzero exit); 7 a retired manifest (nothing ran). Stalled loops
-still exit 0 — the escalation line LOOP_STALLED on stdout is the page, and
-it fires once per stall transition. Retired loops never emit it.
+Usage and exit codes live in HELP below (`loop --help`, `loop <command> --help`).
+Stalled loops still exit 0 — the escalation line LOOP_STALLED on stdout is the
+page, and it fires once per stall transition. Retired loops never emit it.
 """
 from __future__ import annotations
 
@@ -83,6 +72,84 @@ EXIT_OK = 0
 EXIT_INFRA = 5
 EXIT_MISSING_BIN = 6
 EXIT_MANIFEST = 7
+
+HELP_FLAGS = ("-h", "--help")
+HELP = {
+    "": """\
+loop - tick runner and status collector for loop manifests
+
+Usage: loop <command> [args]
+
+Commands:
+  tick <manifest> [-- <cmd...>]       Run one tick and record its receipt
+  status [--json] <manifest...>       Print loop state, one JSON object per line
+  validate [--json] <file...>         Check manifests or receipts
+  help [command]                      Show help (also: loop <command> --help)
+
+Exit codes:
+  0  ok; for tick, any healthy outcome (a stalled loop still exits 0)
+  1  status/validate: at least one file is missing or invalid
+  5  tick: infra_error (missing/invalid receipt, or the command failed)
+  6  tick: a `requires` binary is missing (command not run)
+  7  usage error (any command, or none given); for tick, also a missing or
+     invalid manifest, a retired loop, or no command to run (nothing ran)
+
+Receipt and manifest reference: docs/adoption-lite.md
+""",
+    "tick": """\
+Usage: loop tick <manifest> [-- <cmd...>]
+
+Run one tick, forward the command's stdout and stderr, and append its receipt
+to the manifest's ledger. Without a command, runs the manifest's "command".
+Everything after `--` belongs to the command, flags included.
+
+The last LOOP_RECEIPT line on the command's stdout is the receipt:
+  LOOP_RECEIPT {"loop":"<id>","run":"<iso8601>","outcome":"no_op","effects":[]}
+Outcomes: acted, measured, no_op, infra_error.
+LOOP_STALLED is printed on stdout once, when the loop becomes stalled.
+
+Example:
+  loop tick loop.json -- ./tick.sh
+
+Flags:
+  -h, --help   Show this help; runs nothing
+
+Exit codes: 0 healthy tick, even if stalled; 5 infra_error (missing/invalid
+receipt, or the command failed); 6 a `requires` binary is missing; 7 usage
+error, missing/invalid manifest, retired loop, or no command (nothing ran).
+""",
+    "status": """\
+Usage: loop status [--json] <manifest...>
+
+Print one JSON object per loop (JSONL). Read-only; never ticks. A manifest that
+cannot be loaded gets a {"manifest","error"} row.
+
+Example:
+  loop status ~/.hermes/loops/*.json
+
+Flags:
+  --json       Accepted for consistency; output is always JSON
+  -h, --help   Show this help
+
+Exit codes: 0 ok; 1 a manifest is missing or invalid; 7 usage error.
+""",
+    "validate": """\
+Usage: loop validate [--json] <manifest-or-receipt...>
+
+Check file structure. A JSON object with "outcome" and no "schema_version" is
+a receipt; anything else is a manifest. Read-only.
+
+Example:
+  loop validate loop.json
+
+Flags:
+  --json       Print {"path","ok","errors"} per file on stdout (JSONL);
+               "errors" is omitted when ok
+  -h, --help   Show this help
+
+Exit codes: 0 all valid; 1 a file is missing or invalid; 7 usage error.
+""",
+}
 
 LOOP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 
@@ -628,10 +695,50 @@ def write_stall_state(ledger_path, stalled):
 # ---------------------------------------------------------------- commands
 
 
+def usage_error(message, token=None, command=""):
+    """Print one compact JSON error line (<= 300 bytes) on stderr."""
+    if token is not None:
+        # Escape and clip so an arbitrary token stays printable and bounded.
+        message += ": " + ascii(token)[1:-1][:60]
+    print(json.dumps({
+        "code": "usage", "message": message, "retryable": False, "write_sent": False,
+        "next": f"loop {command} --help" if command else "loop --help",
+    }, separators=(",", ":")), file=sys.stderr)
+    return EXIT_MANIFEST
+
+
+def show_help(command=""):
+    sys.stdout.write(HELP[command])
+    return EXIT_OK
+
+
+def parse_inspection_args(command, argv):
+    """Split read-only command args into (paths, as_json, exit_code).
+
+    A non-None exit_code means help or a usage error was already printed.
+    """
+    if any(arg in HELP_FLAGS for arg in argv):
+        return [], False, show_help(command)
+    paths = [arg for arg in argv if arg != "--json"]
+    for arg in paths:
+        if arg.startswith("-"):
+            return [], False, usage_error("unknown flag", arg, command)
+    if not paths:
+        return [], False, usage_error(f"{command} needs at least one file", command=command)
+    return paths, "--json" in argv, None
+
+
 def cmd_tick(argv):
+    # Only the manifest slot and the one after it are ours. Later arguments
+    # belong to the child command, which may be given without `--`.
+    for arg in argv[:2]:
+        if arg in HELP_FLAGS:
+            return show_help("tick")
+    for index, arg in enumerate(argv[:2]):
+        if arg.startswith("-") and not (index == 1 and arg == "--"):
+            return usage_error("unknown flag", arg, "tick")
     if not argv:
-        print("usage: loop tick <manifest> -- <cmd...>", file=sys.stderr)
-        return EXIT_MANIFEST
+        return usage_error("tick needs a manifest", command="tick")
     manifest_path = argv[0]
     rest = argv[1:]
     if rest and rest[0] == "--":
@@ -802,11 +909,11 @@ def synth_receipt(manifest, outcome, detail, missing):
 
 
 def cmd_status(argv):
-    if not argv:
-        print("usage: loop status <manifest...>", file=sys.stderr)
-        return EXIT_MANIFEST
+    paths, _, exit_code = parse_inspection_args("status", argv)
+    if exit_code is not None:
+        return exit_code
     failed = False
-    for manifest_path in argv:
+    for manifest_path in paths:
         manifest, errors = load_manifest(manifest_path)
         if errors:
             print(json.dumps({"manifest": str(pathlib.Path(manifest_path).resolve()),
@@ -848,40 +955,57 @@ def _looks_like_receipt(path):
 
 
 def cmd_validate(argv):
-    if not argv:
-        print("usage: loop validate <manifest-or-receipt...>", file=sys.stderr)
-        return EXIT_MANIFEST
+    paths, as_json, exit_code = parse_inspection_args("validate", argv)
+    if exit_code is not None:
+        return exit_code
     failed = False
-    for manifest_path in argv:
-        path = pathlib.Path(os.path.expanduser(str(manifest_path)))
+    for name in paths:
+        path = pathlib.Path(os.path.expanduser(name))
         if _looks_like_receipt(path):
             receipt, problem = validate_receipt(path.read_text())
-            if problem or receipt is None:
-                print(f"INVALID {manifest_path}: {problem or 'invalid receipt'}", file=sys.stderr)
-                failed = True
-            else:
-                print(f"ok {manifest_path}")
-            continue
-        _, errors = load_manifest(manifest_path)
-        if errors:
-            for error in errors:
-                print(f"INVALID {manifest_path}: {error}", file=sys.stderr)
-            failed = True
+            errors = [problem or "invalid receipt"] if problem or receipt is None else []
         else:
-            print(f"ok {manifest_path}")
+            _, errors = load_manifest(name)
+        failed = failed or bool(errors)
+        if as_json:
+            record = {"path": name, "ok": not errors}
+            if errors:
+                record["errors"] = errors
+            print(json.dumps(record, separators=(",", ":")))
+        elif errors:
+            for error in errors:
+                print(f"INVALID {name}: {error}", file=sys.stderr)
+        else:
+            print(f"ok {name}")
     return 1 if failed else 0
+
+
+def cmd_help(argv):
+    topics = [arg for arg in argv if arg not in HELP_FLAGS]
+    if not topics or topics == ["help"]:
+        return show_help()
+    if topics[0] not in HELP:
+        return usage_error("unknown command", topics[0])
+    if len(topics) > 1:
+        return usage_error("unexpected argument", topics[1])
+    return show_help(topics[0])
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
-        return EXIT_MANIFEST if not argv else EXIT_OK
-    handler = {"tick": cmd_tick, "status": cmd_status, "validate": cmd_validate}.get(argv[0])
-    if handler is None:
-        print(f"unknown command: {argv[0]}", file=sys.stderr)
-        print(__doc__)
+    if len(argv) > 1 and argv[0] == "--json":
+        # `loop --json status x` means `loop status --json x`.
+        argv[:2] = [argv[1], "--json"]
+    if not argv:
+        show_help()
         return EXIT_MANIFEST
+    if argv[0] in HELP_FLAGS:
+        return show_help()
+    handler = {
+        "tick": cmd_tick, "status": cmd_status, "validate": cmd_validate, "help": cmd_help,
+    }.get(argv[0])
+    if handler is None:
+        return usage_error("unknown flag" if argv[0].startswith("-") else "unknown command", argv[0])
     return handler(argv[1:])
 
 

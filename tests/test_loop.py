@@ -1304,5 +1304,108 @@ class GoalFieldTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class CliHelpAndUsageTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.marker = self.dir / "ran"
+        self.cmd = script_cmd(
+            self.dir,
+            f"#!/bin/sh\necho \"$@\" > {self.marker}\n" + receipt_echo_line() + "\n",
+        )
+        self.manifest = str(write_manifest(self.dir, command=self.cmd))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def assert_nothing_ran(self):
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.dir / "ledger").exists())
+
+    def assert_usage_error(self, proc, token, next_command):
+        self.assertEqual(proc.returncode, loop.EXIT_MANIFEST)
+        self.assertEqual(proc.stdout, "")
+        self.assertLessEqual(len(proc.stderr.encode()), 300)
+        self.assertEqual(len(proc.stderr.splitlines()), 1)
+        error = json.loads(proc.stderr)
+        self.assertEqual(set(error), {"code", "message", "retryable", "write_sent", "next"})
+        self.assertIn(token, error["message"])
+        self.assertEqual(error["next"], next_command)
+        self.assertFalse(error["retryable"])
+        self.assertFalse(error["write_sent"])
+        self.assert_nothing_ran()
+
+    def test_root_help(self):
+        for args in (["--help"], ["-h"], ["help"], ["help", "--help"]):
+            with self.subTest(args=args):
+                proc = run_loop(*args)
+                self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+                self.assertEqual(proc.stdout, loop.HELP[""])
+        self.assertLessEqual(len(proc.stdout.encode()), 2048)
+        for code in (0, 1, loop.EXIT_INFRA, loop.EXIT_MISSING_BIN, loop.EXIT_MANIFEST):
+            self.assertRegex(proc.stdout, rf"(?m)^  {code}  ")
+
+    def test_subcommand_help(self):
+        for name in ("tick", "status", "validate"):
+            for args in ([name, "--help"], [name, "-h"], ["help", name],
+                         [name, self.manifest, "--help"]):
+                with self.subTest(args=args):
+                    proc = run_loop(*args)
+                    self.assertEqual((proc.returncode, proc.stderr), (0, ""))
+                    self.assertTrue(proc.stdout.startswith(f"Usage: loop {name} "))
+                    self.assertLessEqual(len(proc.stdout.encode()), 1536)
+        self.assert_nothing_ran()
+
+    def test_unknown_command(self):
+        self.assert_usage_error(run_loop("bogus"), "bogus", "loop --help")
+        self.assert_usage_error(run_loop("help", "bogus"), "bogus", "loop --help")
+        self.assert_usage_error(run_loop("--bogus"), "unknown flag: --bogus", "loop --help")
+
+    def test_error_is_bounded_for_hostile_tokens(self):
+        for char in ("x", "\n", '"', "\\", "\U0001f600"):
+            with self.subTest(char=char):
+                self.assert_usage_error(run_loop(char * 500), "unknown command", "loop --help")
+
+    def test_unknown_flag_never_runs(self):
+        for name in ("tick", "status", "validate"):
+            for args in ([name, "--bogus", self.manifest], [name, self.manifest, "--bogus"]):
+                with self.subTest(args=args):
+                    self.assert_usage_error(run_loop(*args), "--bogus", f"loop {name} --help")
+        self.assert_usage_error(run_loop("tick", self.manifest, "--json"), "--json", "loop tick --help")
+        self.assert_usage_error(run_loop("--json", "tick", self.manifest), "--json", "loop tick --help")
+
+    def test_missing_arguments(self):
+        for name in ("tick", "status", "validate"):
+            self.assert_usage_error(run_loop(name), name, f"loop {name} --help")
+
+    def test_status_json_flag_in_any_position(self):
+        plain = run_loop("status", self.manifest)
+        self.assertEqual(json.loads(plain.stdout)["loop"], "test-loop")
+        for args in (["status", "--json", self.manifest], ["status", self.manifest, "--json"],
+                     ["--json", "status", self.manifest]):
+            with self.subTest(args=args):
+                proc = run_loop(*args)
+                self.assertEqual((proc.returncode, proc.stdout), (0, plain.stdout))
+        self.assert_nothing_ran()
+
+    def test_validate_json(self):
+        bad = self.dir / "bad.json"
+        bad.write_text(json.dumps({"schema_version": 1}))
+        proc = run_loop("validate", self.manifest, str(bad), "--json")
+        self.assertEqual((proc.returncode, proc.stderr), (1, ""))
+        good_row, bad_row = map(json.loads, proc.stdout.splitlines())
+        self.assertEqual(good_row, {"path": self.manifest, "ok": True})
+        self.assertFalse(bad_row["ok"])
+        self.assertTrue(bad_row["errors"])
+
+    def test_tick_leaves_child_flags_alone(self):
+        for separator in (["--"], []):
+            with self.subTest(separator=separator):
+                proc = run_loop("tick", self.manifest, *separator, *self.cmd, "--help", "--json")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.marker.read_text(), "--help --json\n")
+                self.assertTrue(proc.stdout.startswith(loop.RECEIPT_PREFIX))
+
+
 if __name__ == "__main__":
     unittest.main()
