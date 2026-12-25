@@ -134,6 +134,20 @@ loop status ~/.hermes/loops/*.json
 #  "last_reason":"queue empty","waiting_on":null}
 ```
 
+`loop status` and `loop validate` accept `--json`; status output is always
+JSON. `loop tick` does not, because its stdout belongs to the command. Flags
+for the command go after `--`.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | ok; for `tick`, any healthy outcome, even when stalled |
+| 1 | `status`/`validate`: a file is missing or invalid |
+| 5 | `tick`: `infra_error` |
+| 6 | `tick`: a `requires` binary is missing |
+| 7 | usage error; for `tick`, also a missing or invalid manifest, a retired loop, or no command |
+
+Usage errors print one JSON line on stderr and nothing on stdout.
+
 ## Picking an archetype
 
 | Archetype | Unit of work | Progress is | Concrete examples |
