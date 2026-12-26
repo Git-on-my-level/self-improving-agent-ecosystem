@@ -6,11 +6,16 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import pathlib
+import re
 import stat
 import sys
 import tempfile
+
+_ISO_TZ_FIX_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_ASCII_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
 
 
 class BridgeError(Exception):
@@ -79,6 +84,29 @@ def digest(path: pathlib.Path, run_root_real: pathlib.Path) -> str | None:
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return True
+    return math.isfinite(value)
+
+
+def _validate_iso_timestamp(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise BridgeError(f"{label}: ts must be a timezone-aware ISO-8601 string")
+    text = value.strip()
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else _ISO_TZ_FIX_RE.sub(r"\1:\2", text)
+    try:
+        parsed = dt.datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            raise ValueError("missing timezone")
+        parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise BridgeError(f"{label}: invalid ts {value!r}: {exc}") from exc
+    return text
+
+
 def now() -> str:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -119,25 +147,44 @@ def main() -> int:
             "reject": "candidate_rejected",
             "error": "candidate_failed",
         }
-        for line_number, raw in enumerate(a.ledger.read_text(encoding="utf-8").splitlines(), 1):
+        for line_number, raw in enumerate(_ASCII_LINE_SPLIT_RE.split(a.ledger.read_text(encoding="utf-8")), 1):
             if not raw.strip():
                 continue
+            label = f"{a.ledger.name}:{line_number}"
             try:
                 item = json.loads(raw)
             except json.JSONDecodeError as exc:
-                raise BridgeError(f"{a.ledger.name}:{line_number}: invalid JSON: {exc}") from exc
+                raise BridgeError(f"{label}: invalid JSON: {exc}") from exc
             if not isinstance(item, dict):
-                raise BridgeError(f"{a.ledger.name}:{line_number}: ledger row must be a JSON object")
+                raise BridgeError(f"{label}: ledger row must be a JSON object")
             action = item.get("action")
             if not isinstance(action, str) or action not in mapping:
                 continue
             raw_tick = item.get("tick", 0)
             if isinstance(raw_tick, bool) or not isinstance(raw_tick, int):
-                raise BridgeError(f"{a.ledger.name}:{line_number}: tick must be an integer")
+                raise BridgeError(f"{label}: tick must be an integer")
             if raw_tick <= 0:
                 continue
             tick = raw_tick
-            diff = str(item.get("diff_hash") or "none")
+            raw_diff = item.get("diff_hash")
+            if raw_diff is None or raw_diff == "":
+                diff = "none"
+            elif isinstance(raw_diff, str) and raw_diff.strip() and not any(c in raw_diff for c in "\n\r\x00"):
+                diff = raw_diff.strip()
+            else:
+                raise BridgeError(f"{label}: diff_hash must be a single-line string")
+            raw_ts = item.get("ts")
+            occurred_at = now() if raw_ts is None or raw_ts == "" else _validate_iso_timestamp(raw_ts, label)
+            objective = item.get("objective")
+            if objective is not None and not _is_finite_number(objective):
+                raise BridgeError(f"{label}: objective must be a finite number or null")
+            correct = item.get("correct")
+            if correct is not None and not isinstance(correct, bool):
+                raise BridgeError(f"{label}: correct must be a boolean or null")
+            for opt_field in ("agent_model", "parent", "commit"):
+                opt_val = item.get(opt_field)
+                if opt_val is not None and not isinstance(opt_val, str):
+                    raise BridgeError(f"{label}: {opt_field} must be a string or null")
             candidate = f"avo:{a.loop}:{tick}:{diff}"
             run_dir = _safe_run_dir(run_root, run_root_real, item.get("run_dir"))
             evidence = []
@@ -155,14 +202,16 @@ def main() -> int:
             if metrics is None:
                 metrics = {}
             elif not isinstance(metrics, dict):
-                raise BridgeError(f"{a.ledger.name}:{line_number}: metrics must be an object")
+                raise BridgeError(f"{label}: metrics must be an object")
             accepted = item.get("commit") if action == "accept" else None
             status = "ok" if action == "accept" else ("failed" if action == "error" else "rejected")
+            raw_note = item.get("note")
+            reason = raw_note.strip() if isinstance(raw_note, str) and raw_note.strip() else (str(raw_note) if raw_note not in (None, "") else action)
             event = {
                 "schema_version": 1,
                 "event_id": f"avo-{a.loop}-{tick}-{diff}",
                 "type": mapping[action],
-                "occurred_at": item.get("ts") or now(),
+                "occurred_at": occurred_at,
                 "ecosystem": eco_name,
                 "loop": a.loop,
                 "candidate_id": candidate,
@@ -185,21 +234,21 @@ def main() -> int:
                 "evidence": evidence,
                 "result": {
                     "status": status,
-                    "reason": str(item.get("note") or action),
-                    "correct": item.get("correct"),
-                    "objective": item.get("objective"),
+                    "reason": reason,
+                    "correct": correct,
+                    "objective": objective,
                     "metrics": metrics,
                 },
                 "authority": {"level": loop.get("authority", "propose"), "decision": "allowed", "approver": None},
                 "extensions": {"avo": {"tick": tick, "action": action, "diff_hash": diff, "verify": item.get("verify")}},
             }
             events.append(event)
-        text = "".join(json.dumps(e, sort_keys=True, separators=(",", ":")) + "\n" for e in events)
+        text = "".join(json.dumps(e, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n" for e in events)
         if a.output:
             _atomic_write_text(a.output, text)
         else:
             sys.stdout.write(text)
-    except (BridgeError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (BridgeError, OSError, UnicodeDecodeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0

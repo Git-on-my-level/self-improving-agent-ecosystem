@@ -104,6 +104,61 @@ class ProgressCheckTests(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertNotIn("Traceback", res.stderr)
 
+    def test_subsecond_over_budget_is_stale_and_future_skew_guarded(self) -> None:
+        # 86400.5 seconds old against an 86400s budget must be stale, not truncated to 86400.
+        over = self.run_check([event("e1", "candidate_accepted", "2026-01-08T23:59:59.500000Z")], 86400)
+        self.assertEqual(over.returncode, 1, over.stdout + over.stderr)
+        self.assertIn("stale: improve", over.stdout)
+
+        # Far-future event (> 300s ahead of --now) must not mask a stale loop.
+        future = self.run_check([
+            event("e1", "candidate_accepted", "2026-01-01T00:00:00Z"),
+            event("e2", "candidate_accepted", "2026-01-10T01:00:00Z"),
+        ], 86400)
+        self.assertEqual(future.returncode, 1, future.stdout + future.stderr)
+        self.assertIn("stale: improve", future.stdout)
+
+        # Mild forward clock skew (<= 300s) stays healthy with non-negative age.
+        mild = self.run_check([event("e1", "candidate_accepted", "2026-01-10T00:01:00Z")], 86400, "--json")
+        self.assertEqual(mild.returncode, 0, mild.stdout + mild.stderr)
+        row = json.loads(mild.stdout.strip())
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["age_seconds"], 0)
+
+    def test_overflow_timestamp_empty_now_missing_loop_id_and_u2028(self) -> None:
+        overflow = self.run_check([event("e1", "candidate_accepted", "9999-12-31T23:59:59-05:00")])
+        self.assertEqual(overflow.returncode, 2)
+        self.assertNotIn("Traceback", overflow.stderr)
+
+        tmp = self.tempdir()
+        manifest = json.loads((ROOT / "templates" / "ecosystem.json").read_text(encoding="utf-8"))
+        (tmp / "ecosystem.json").write_text(json.dumps(manifest), encoding="utf-8")
+        ev = event("e1", "candidate_accepted", "2026-01-09T12:00:00Z")
+        ev["result"]["reason"] = "part1\u2028part2"
+        (tmp / "events.jsonl").write_text(json.dumps(ev, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        u2028_res = subprocess.run(
+            [sys.executable, str(CHECK), str(tmp / "ecosystem.json"), "--now", NOW],
+            text=True, encoding="utf-8", capture_output=True,
+        )
+        self.assertEqual(u2028_res.returncode, 0, u2028_res.stderr)
+
+        empty_now = subprocess.run(
+            [sys.executable, str(CHECK), str(tmp / "ecosystem.json"), "--now", ""],
+            text=True, encoding="utf-8", capture_output=True,
+        )
+        self.assertEqual(empty_now.returncode, 2)
+        self.assertNotIn("Traceback", empty_now.stderr)
+
+        manifest["loops"][0]["id"] = "   "
+        (tmp / "ecosystem.json").write_text(json.dumps(manifest), encoding="utf-8")
+        bad_id = subprocess.run(
+            [sys.executable, str(CHECK), str(tmp / "ecosystem.json"), "--now", NOW],
+            text=True, encoding="utf-8", capture_output=True,
+        )
+        self.assertEqual(bad_id.returncode, 2)
+        self.assertNotIn("Traceback", bad_id.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

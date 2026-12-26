@@ -29,9 +29,19 @@ done
 [ -n "$repo" ] || { usage; exit 2; }
 [ -n "$ref" ] || { echo "refusing to install without --ref: pack imports must be pinned" >&2; exit 2; }
 [ -n "$prefix" ] || { usage; exit 2; }
+case "$repo" in
+  ext::*) echo "invalid --repo: ext:: remotes are forbidden" >&2; exit 2 ;;
+esac
 case "$ref" in
   -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;;
+  *:*|*[[:space:]]*) echo "invalid --ref: must be a commit, tag, or branch name" >&2; exit 2 ;;
 esac
+while [ "${prefix%/}" != "$prefix" ] && [ "$prefix" != "/" ]; do
+  prefix=${prefix%/}
+done
+while [ "${subdir%/}" != "$subdir" ] && [ "$subdir" != "/" ]; do
+  subdir=${subdir%/}
+done
 case "$subdir" in
   ""|/*|..|*/..|../*|*/../*|*\\*)
     echo "invalid --subdir: must be a relative path inside the repository" >&2
@@ -45,21 +55,28 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
   exit 1
 fi
 
-parent=$(dirname "$prefix")
-mkdir -p "$parent"
+parent=$(dirname -- "$prefix")
+case "$parent" in
+  -*) parent="./$parent" ;;
+esac
+mkdir -p -- "$parent"
 tmp=$(mktemp -d "$parent/.graft-install.XXXXXX")
 cleanup() {
-  [ ! -d "$tmp" ] || rm -rf "$tmp"
+  if [ -d "$tmp" ]; then
+    chmod -R u+rwX "$tmp" 2>/dev/null || true
+    rm -rf -- "$tmp"
+  fi
 }
 trap cleanup 0 HUP INT TERM
 
-git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false \
+git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
   clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
-if ! git -C "$tmp/repo" fetch --depth 1 origin -- "$ref"; then
+if ! git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
+  fetch --depth 1 origin -- "$ref"; then
   echo "unable to fetch requested graft ref: $ref" >&2
   exit 1
 fi
-git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false \
+git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
   checkout --detach FETCH_HEAD
 actual=$(git -C "$tmp/repo" rev-parse HEAD)
 
@@ -74,7 +91,7 @@ case "$ref" in
     ;;
 esac
 
-rm -rf "$tmp/repo/.git"
+rm -rf -- "$tmp/repo/.git"
 
 if [ -L "$tmp/repo/$subdir" ] || [ ! -d "$tmp/repo/$subdir" ] || [ ! -f "$tmp/repo/$subdir/graft.json" ] || [ -L "$tmp/repo/$subdir/graft.json" ]; then
   echo "no regular graft.json found under $subdir at revision $actual" >&2
@@ -88,14 +105,14 @@ case "$subdir_real" in
   *) echo "subdir escapes repository root: $subdir" >&2; exit 1 ;;
 esac
 
-mkdir "$tmp/stage"
+mkdir -- "$tmp/stage"
 # Copy declared pack content only: data files, never permissions, never hooks.
-cp -RP "$tmp/repo/$subdir/." "$tmp/stage/"
+cp -RP -- "$tmp/repo/$subdir/." "$tmp/stage/"
 find "$tmp/stage" -type f -exec chmod 644 {} +
 find "$tmp/stage" -type d -exec chmod 755 {} +
 
-mv "$tmp/stage" "$prefix"
-rm -rf "$tmp"
+mv -- "$tmp/stage" "$prefix"
+rm -rf -- "$tmp"
 trap - 0 HUP INT TERM
 
 echo "Fetched graft pack source at $prefix"

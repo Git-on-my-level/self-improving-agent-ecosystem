@@ -14,6 +14,8 @@ from typing import Any
 
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+_ISO_TZ_FIX_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_ASCII_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
 EVENT_TYPES = {
     "observation_recorded", "observer_failed", "no_action",
     "candidate_started", "candidate_built", "candidate_scored",
@@ -187,13 +189,13 @@ def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholde
             findings.error(f"role {role} must declare capabilities")
         identity = spec.get("identity")
         state_root = spec.get("state_root")
-        if not isinstance(identity, str) or not identity:
+        if not isinstance(identity, str) or not identity.strip():
             findings.error(f"role {role} must declare identity")
         elif identity in identities:
             findings.warn(f"roles {identities[identity]} and {role} share identity {identity}")
         else:
             identities[identity] = role
-        if not isinstance(state_root, str) or not state_root:
+        if not isinstance(state_root, str) or not state_root.strip():
             findings.error(f"role {role} must declare state_root")
         elif state_root in roots:
             findings.error(f"roles {roots[state_root]} and {role} share state_root {state_root}")
@@ -245,14 +247,19 @@ def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholde
             for sensor in sensors:
                 if isinstance(sensor, dict) and sensor.get("kind") == "agent":
                     findings.warn(f"{prefix} sensor {sensor.get('id', '?')} depends on an agent; prefer deterministic collection")
+        driver = loop.get("driver")
+        if isinstance(driver, dict) and roles:
+            driver_role = driver.get("role")
+            if not isinstance(driver_role, str) or driver_role not in roles:
+                findings.error(f"{prefix}.driver.role references unknown role {driver_role!r}")
         budgets = loop.get("budgets")
-        if not isinstance(budgets, dict) or "max_cost_per_day" not in budgets:
+        if not isinstance(budgets, dict) or "max_cost_per_day" not in budgets or "max_attempts_per_day" not in budgets:
             findings.error(f"{prefix} must declare attempt and cost budgets")
         if "progress_budget_seconds" not in loop:
             message = f"{prefix} declares no progress_budget_seconds; liveness alone cannot detect a stuck loop"
             findings.error(message) if data.get("profile") == "live" else findings.warn(message)
         authority = loop.get("authority")
-        if isinstance(authority, str) and authority in ("publish", "stage", "promote") and not loop.get("promotion"):
+        if isinstance(authority, str) and authority in ("publish", "stage", "promote") and not isinstance(loop.get("promotion"), dict):
             findings.error(f"{prefix} has {authority} authority without a promotion contract")
 
     profile = data.get("profile", "project")
@@ -305,12 +312,15 @@ def validate_policy(data: dict[str, Any], findings: Findings, allow_placeholders
 def parse_datetime(value: Any) -> bool:
     if not isinstance(value, str) or not value:
         return False
-    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else _ISO_TZ_FIX_RE.sub(r"\1:\2", value)
     try:
         parsed = dt.datetime.fromisoformat(normalized)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return False
+        parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
         return False
-    return parsed.tzinfo is not None
+    return True
 
 
 def validate_events(
@@ -330,11 +340,11 @@ def validate_events(
     raw_roles = (manifest or {}).get("roles", {})
     roles = set(raw_roles) if isinstance(raw_roles, dict) else set()
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = _ASCII_LINE_SPLIT_RE.split(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         findings.error("missing events.jsonl")
         return
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         findings.error(f"cannot read events.jsonl: {exc}")
         return
     seen_events: set[str] = set()
@@ -378,12 +388,22 @@ def validate_events(
             pass
         elif manifest_name and ecosystem != manifest_name:
             findings.error(f"events.jsonl:{line_number}: ecosystem does not match manifest")
-        if isinstance(event_type, str) and event_type in CANDIDATE_EVENTS and not event.get("candidate_id"):
+        candidate_id = event.get("candidate_id")
+        if isinstance(event_type, str) and event_type in CANDIDATE_EVENTS and (
+            not isinstance(candidate_id, str) or not candidate_id.strip()
+        ):
             findings.error(f"events.jsonl:{line_number}: {event_type} requires candidate_id")
-        if not event.get("idempotency_key"):
+        idempotency_key = event.get("idempotency_key")
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             findings.error(f"events.jsonl:{line_number}: missing idempotency_key")
         result = event.get("result")
-        if not isinstance(result, dict) or not result.get("status") or not result.get("reason"):
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("status"), str)
+            or not result["status"].strip()
+            or not isinstance(result.get("reason"), str)
+            or not result["reason"].strip()
+        ):
             findings.error(f"events.jsonl:{line_number}: result needs status and reason")
         elif event_type == "candidate_accepted":
             objective = result.get("objective")
@@ -396,7 +416,8 @@ def validate_events(
                 findings.error(f"events.jsonl:{line_number}: discover objective must be finite or null")
 
 
-def validate_schemas(repo_root: pathlib.Path, findings: Findings) -> None:
+def validate_schemas(repo_root: pathlib.Path, findings: Findings) -> dict[str, dict[str, Any]]:
+    loaded: dict[str, dict[str, Any]] = {}
     for path in sorted((repo_root / "schemas").glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -405,6 +426,9 @@ def validate_schemas(repo_root: pathlib.Path, findings: Findings) -> None:
             continue
         if not isinstance(data, dict) or data.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
             findings.error(f"schema {path.name} must use JSON Schema 2020-12")
+            continue
+        loaded[path.name] = data
+    return loaded
 
 
 def _configure_utf8_stdio() -> None:
@@ -422,24 +446,28 @@ def main() -> int:
     target = args.target.resolve()
     findings = Findings()
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    validate_schemas(repo_root, findings)
+    schemas = validate_schemas(repo_root, findings)
     manifest = load_json(target / "ecosystem.json", findings)
     policy = load_json(target / "policy.json", findings)
     if manifest is not None:
-        schema = json.loads((repo_root / "schemas" / "ecosystem.schema.json").read_text(encoding="utf-8"))
-        validate_schema_instance(manifest, schema, "ecosystem.json", findings, args.allow_placeholders)
+        eco_schema = schemas.get("ecosystem.schema.json")
+        if eco_schema is not None:
+            validate_schema_instance(manifest, eco_schema, "ecosystem.json", findings, args.allow_placeholders)
         validate_manifest(manifest, findings, args.allow_placeholders)
     if policy is not None:
-        schema = json.loads((repo_root / "schemas" / "policy.schema.json").read_text(encoding="utf-8"))
-        validate_schema_instance(policy, schema, "policy.json", findings, args.allow_placeholders)
+        policy_schema = schemas.get("policy.schema.json")
+        if policy_schema is not None:
+            validate_schema_instance(policy, policy_schema, "policy.json", findings, args.allow_placeholders)
         validate_policy(policy, findings, args.allow_placeholders)
     state = manifest.get("state") if isinstance(manifest, dict) else None
     event_store = state.get("event_store") if isinstance(state, dict) else None
     event_rel = event_store if isinstance(event_store, str) and event_store else "events.jsonl"
     event_path = target / event_rel
     # Validate each event against the declared schema as well as cross-file invariants.
-    event_schema = json.loads((repo_root / "schemas" / "event.schema.json").read_text(encoding="utf-8"))
-    validate_events(event_path, manifest, findings, args.allow_placeholders, event_schema=event_schema)
+    validate_events(
+        event_path, manifest, findings, args.allow_placeholders,
+        event_schema=schemas.get("event.schema.json"),
+    )
 
     for message in findings.warnings:
         print(f"warning: {message}")

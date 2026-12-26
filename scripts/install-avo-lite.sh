@@ -20,9 +20,19 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-case "$ref" in
-  -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;;
+[ -n "$repo" ] || { usage; exit 2; }
+[ -n "$prefix" ] || { usage; exit 2; }
+case "$repo" in
+  ext::*) echo "invalid --repo: ext:: remotes are forbidden" >&2; exit 2 ;;
 esac
+case "$ref" in
+  "") ;;
+  -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;;
+  *:*|*[[:space:]]*) echo "invalid --ref: must be a commit, tag, or branch name" >&2; exit 2 ;;
+esac
+while [ "${prefix%/}" != "$prefix" ] && [ "$prefix" != "/" ]; do
+  prefix=${prefix%/}
+done
 
 command -v git >/dev/null 2>&1 || { echo "git is required" >&2; exit 2; }
 if [ -e "$prefix" ] || [ -L "$prefix" ]; then
@@ -30,24 +40,34 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
   exit 1
 fi
 
-parent=$(dirname "$prefix")
-mkdir -p "$parent"
+parent=$(dirname -- "$prefix")
+case "$parent" in
+  -*) parent="./$parent" ;;
+esac
+mkdir -p -- "$parent"
 tmp=$(mktemp -d "$parent/.avo-lite-install.XXXXXX")
 cleanup() {
-  [ ! -d "$tmp" ] || rm -rf "$tmp"
+  if [ -d "$tmp" ]; then
+    chmod -R u+rwX "$tmp" 2>/dev/null || true
+    rm -rf -- "$tmp"
+  fi
 }
 trap cleanup 0 HUP INT TERM
 
 if [ -z "$ref" ]; then
-  git clone --depth 1 -- "$repo" "$tmp/repo"
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
+    clone --depth 1 -- "$repo" "$tmp/repo"
   source_desc="latest default branch ($(git -C "$tmp/repo" rev-parse --abbrev-ref HEAD))"
 else
-  git clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
-  if ! git -C "$tmp/repo" fetch --depth 1 origin -- "$ref"; then
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
+    clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
+  if ! git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
+    fetch --depth 1 origin -- "$ref"; then
     echo "unable to fetch requested AVO-lite ref: $ref" >&2
     exit 1
   fi
-  git -C "$tmp/repo" checkout --detach FETCH_HEAD
+  git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
+    checkout --detach FETCH_HEAD
   source_desc="requested ref $ref"
 fi
 actual=$(git -C "$tmp/repo" rev-parse HEAD)
@@ -63,8 +83,8 @@ case "$ref" in
     ;;
 esac
 
-mv "$tmp/repo" "$prefix"
-rmdir "$tmp"
+mv -- "$tmp/repo" "$prefix"
+rmdir -- "$tmp"
 trap - 0 HUP INT TERM
 
 echo "Installed AVO-lite source at $prefix"
