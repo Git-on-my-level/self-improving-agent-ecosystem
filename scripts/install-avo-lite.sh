@@ -10,6 +10,10 @@ usage() {
   echo "Installs the latest default branch unless --ref pins a revision." >&2
 }
 
+safe_git() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never "$@"
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --prefix) [ "$#" -ge 2 ] || { usage; exit 2; }; prefix=$2; shift 2 ;;
@@ -20,19 +24,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$repo" ] || { usage; exit 2; }
-[ -n "$prefix" ] || { usage; exit 2; }
-case "$repo" in
-  ext::*) echo "invalid --repo: ext:: remotes are forbidden" >&2; exit 2 ;;
-esac
-case "$ref" in
-  "") ;;
-  -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;;
-  *:*|*[[:space:]]*) echo "invalid --ref: must be a commit, tag, or branch name" >&2; exit 2 ;;
-esac
-while [ "${prefix%/}" != "$prefix" ] && [ "$prefix" != "/" ]; do
-  prefix=${prefix%/}
-done
+[ -n "$repo" ] && [ -n "$prefix" ] || { usage; exit 2; }
+case "$ref" in -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;; esac
 
 command -v git >/dev/null 2>&1 || { echo "git is required" >&2; exit 2; }
 if [ -e "$prefix" ] || [ -L "$prefix" ]; then
@@ -41,33 +34,21 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
 fi
 
 parent=$(dirname -- "$prefix")
-case "$parent" in
-  -*) parent="./$parent" ;;
-esac
 mkdir -p -- "$parent"
 tmp=$(mktemp -d "$parent/.avo-lite-install.XXXXXX")
-cleanup() {
-  if [ -d "$tmp" ]; then
-    chmod -R u+rwX "$tmp" 2>/dev/null || true
-    rm -rf -- "$tmp"
-  fi
-}
+cleanup() { [ ! -d "$tmp" ] || rm -rf -- "$tmp"; }
 trap cleanup 0 HUP INT TERM
 
 if [ -z "$ref" ]; then
-  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
-    clone --depth 1 -- "$repo" "$tmp/repo"
+  safe_git clone --depth 1 -- "$repo" "$tmp/repo"
   source_desc="latest default branch ($(git -C "$tmp/repo" rev-parse --abbrev-ref HEAD))"
 else
-  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
-    clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
-  if ! git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
-    fetch --depth 1 origin -- "$ref"; then
+  safe_git clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
+  if ! safe_git -C "$tmp/repo" fetch --depth 1 origin -- "$ref"; then
     echo "unable to fetch requested AVO-lite ref: $ref" >&2
     exit 1
   fi
-  git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
-    checkout --detach FETCH_HEAD
+  safe_git -C "$tmp/repo" checkout --detach FETCH_HEAD
   source_desc="requested ref $ref"
 fi
 actual=$(git -C "$tmp/repo" rev-parse HEAD)

@@ -1,8 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Fetch a graft pack without executing any of it. Unlike install-avo-lite.sh,
-# --ref is required: imports must be reproducible, so a pack is always pinned.
+# Fetch a graft pack without executing any of it. --ref is required so imports stay pinned.
 
 repo=""
 ref=""
@@ -13,6 +12,10 @@ usage() {
   echo "usage: $0 --repo URL --ref COMMIT_OR_TAG --prefix DIR [--subdir PATH]" >&2
   echo "Fetches the pack source at a pinned ref into DIR. Never executes pack content." >&2
   echo "After fetching, run scripts/graft-intake.py to validate and digest the pack." >&2
+}
+
+safe_git() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never "$@"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -26,22 +29,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-[ -n "$repo" ] || { usage; exit 2; }
+[ -n "$repo" ] && [ -n "$prefix" ] || { usage; exit 2; }
 [ -n "$ref" ] || { echo "refusing to install without --ref: pack imports must be pinned" >&2; exit 2; }
-[ -n "$prefix" ] || { usage; exit 2; }
-case "$repo" in
-  ext::*) echo "invalid --repo: ext:: remotes are forbidden" >&2; exit 2 ;;
-esac
-case "$ref" in
-  -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;;
-  *:*|*[[:space:]]*) echo "invalid --ref: must be a commit, tag, or branch name" >&2; exit 2 ;;
-esac
-while [ "${prefix%/}" != "$prefix" ] && [ "$prefix" != "/" ]; do
-  prefix=${prefix%/}
-done
-while [ "${subdir%/}" != "$subdir" ] && [ "$subdir" != "/" ]; do
-  subdir=${subdir%/}
-done
+case "$ref" in -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;; esac
 case "$subdir" in
   ""|/*|..|*/..|../*|*/../*|*\\*)
     echo "invalid --subdir: must be a relative path inside the repository" >&2
@@ -56,28 +46,17 @@ if [ -e "$prefix" ] || [ -L "$prefix" ]; then
 fi
 
 parent=$(dirname -- "$prefix")
-case "$parent" in
-  -*) parent="./$parent" ;;
-esac
 mkdir -p -- "$parent"
 tmp=$(mktemp -d "$parent/.graft-install.XXXXXX")
-cleanup() {
-  if [ -d "$tmp" ]; then
-    chmod -R u+rwX "$tmp" 2>/dev/null || true
-    rm -rf -- "$tmp"
-  fi
-}
+cleanup() { [ ! -d "$tmp" ] || rm -rf -- "$tmp"; }
 trap cleanup 0 HUP INT TERM
 
-git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
-  clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
-if ! git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
-  fetch --depth 1 origin -- "$ref"; then
+safe_git clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
+if ! safe_git -C "$tmp/repo" fetch --depth 1 origin -- "$ref"; then
   echo "unable to fetch requested graft ref: $ref" >&2
   exit 1
 fi
-git -C "$tmp/repo" -c core.hooksPath=/dev/null -c core.fsmonitor=false -c submodule.recurse=false -c protocol.ext.allow=never \
-  checkout --detach FETCH_HEAD
+safe_git -C "$tmp/repo" checkout --detach FETCH_HEAD
 actual=$(git -C "$tmp/repo" rev-parse HEAD)
 
 case "$ref" in

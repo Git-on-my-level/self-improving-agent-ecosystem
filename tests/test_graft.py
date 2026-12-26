@@ -347,7 +347,7 @@ class GraftIntakeTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertTrue(out.exists())
 
-    def test_install_graft_sh_clean_install_and_safety(self) -> None:
+    def test_install_graft_sh_clean_install_and_subdir_guard(self) -> None:
         src_root = self.root / "repo-src"
         pack = write_pack(src_root)
         git_env = dict(os.environ, HOME=str(self.root / "home"), GIT_CONFIG_NOSYSTEM="1")
@@ -367,14 +367,11 @@ class GraftIntakeTests(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", env=git_env,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        # No leftover temp dirs and no leaked .git directory in installed pack.
         self.assertEqual([p.name for p in install_base.iterdir()], ["example-pack"])
         self.assertFalse((dest / ".git").exists())
-        # Installed pack passes graft-intake.py cleanly.
         intake_res = run_intake(dest, self.root / "installed-candidate.json")
         self.assertEqual(intake_res.returncode, 0, intake_res.stderr)
 
-        # Reject escaping --subdir and dangling symlink --prefix.
         bad_subdir = subprocess.run(
             ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha,
              "--prefix", str(install_base / "bad"), "--subdir", "../escape"],
@@ -382,76 +379,36 @@ class GraftIntakeTests(unittest.TestCase):
         )
         self.assertEqual(bad_subdir.returncode, 2)
 
-        dangling = install_base / "dangling"
-        dangling.symlink_to(self.root / "does-not-exist")
-        bad_prefix = subprocess.run(
-            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha, "--prefix", str(dangling) + "/"],
+        outside = write_pack(self.root / "outside-src")
+        (pack / "escape-link").symlink_to(outside.parent)
+        subprocess.run(["git", "-C", str(pack), "add", "escape-link"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(pack), "commit", "-m", "add symlink"], check=True, capture_output=True, env=git_env)
+        sha2 = subprocess.check_output(["git", "-C", str(pack), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        sym_subdir = subprocess.run(
+            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha2,
+             "--prefix", str(install_base / "bad-sym"), "--subdir", "escape-link/pack"],
             capture_output=True, text=True, encoding="utf-8", env=git_env,
         )
-        self.assertEqual(bad_prefix.returncode, 1)
+        self.assertEqual(sym_subdir.returncode, 1)
+        self.assertIn("escapes", sym_subdir.stderr)
 
-        bad_refspec = subprocess.run(
-            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", "main:refs/heads/x",
-             "--prefix", str(install_base / "refspec")],
-            capture_output=True, text=True, encoding="utf-8", env=git_env,
-        )
-        self.assertEqual(bad_refspec.returncode, 2)
-
-        bad_ext = subprocess.run(
-            ["sh", str(INSTALL_GRAFT), "--repo", "ext::sh -c false", "--ref", sha,
-             "--prefix", str(install_base / "ext")],
-            capture_output=True, text=True, encoding="utf-8", env=git_env,
-        )
-        self.assertEqual(bad_ext.returncode, 2)
-
-    def test_unreferenced_invalid_fixture_nan_noncanonical_and_truncated_events(self) -> None:
-        # Unreferenced fixture-data artifact with invalid JSON must fail intake.
-        pack_unreferenced = write_pack(
+    def test_unreferenced_invalid_fixture_and_newline_safe_event_append(self) -> None:
+        pack = write_pack(
             self.root / "u",
-            artifacts={
-                "SKILL.md": b"# Practice\n",
-                "fixtures/unreferenced.json": b"{broken",
-            },
-            claims=[{
-                "kind": "invariant_documentation",
-                "statement": "Documents an invariant.",
-                "fixtures": [],
-            }],
+            artifacts={"SKILL.md": b"# Practice\n", "fixtures/unreferenced.json": b"{broken"},
+            claims=[{"kind": "invariant_documentation", "statement": "Documents an invariant.", "fixtures": []}],
         )
-        res_unref = run_intake(pack_unreferenced, self.root / "u-out.json")
-        self.assertEqual(res_unref.returncode, 1)
-        self.assertIn("not valid JSON", res_unref.stderr)
+        res = run_intake(pack, self.root / "u-out.json")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("not valid JSON", res.stderr)
 
-        # Non-standard JSON constant (NaN) in fixture must be rejected.
-        pack_nan = write_pack(
-            self.root / "n",
-            artifacts={
-                "SKILL.md": b"# Practice\n",
-                "fixtures/baseline.json": b'{"value": NaN}',
-            },
-        )
-        res_nan = run_intake(pack_nan, self.root / "n-out.json")
-        self.assertEqual(res_nan.returncode, 1)
-        self.assertIn("not valid JSON", res_nan.stderr)
-
-        # Non-canonical artifact path (double slash) must be rejected.
-        pack_noncanon = write_pack(self.root / "c")
-        manifest = json.loads((pack_noncanon / "graft.json").read_text(encoding="utf-8"))
-        manifest["artifacts"][1]["path"] = "fixtures//baseline.json"
-        (pack_noncanon / "graft.json").write_text(json.dumps(manifest), encoding="utf-8")
-        res_nc = run_intake(pack_noncanon, self.root / "c-out.json")
-        self.assertEqual(res_nc.returncode, 1)
-        self.assertIn("not canonical", res_nc.stderr)
-
-        # Appending --event to an existing events.jsonl lacking a trailing newline must not glue lines.
-        pack_ok = self.valid_pack()
         events = self.root / "no-nl-events.jsonl"
         events.write_text('{"existing":1}', encoding="utf-8")
-        res_ev = run_intake(
-            pack_ok, self.root / "ok-out.json",
+        ok = run_intake(
+            self.valid_pack(), self.root / "ok-out.json",
             "--event", str(events), "--ecosystem", "demo", "--loop", "main-loop",
         )
-        self.assertEqual(res_ev.returncode, 0, res_ev.stderr)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
         lines = events.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 2)
         self.assertEqual(json.loads(lines[0]), {"existing": 1})

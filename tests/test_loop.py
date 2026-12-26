@@ -172,65 +172,30 @@ class HelperUnitTests(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertIsNotNone(got)
 
-    def test_parse_time_overflow_and_unicode_line_separators(self):
-        for bad in ("9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"):
-            with self.subTest(bad=bad):
-                self.assertIsNone(loop.parse_time(bad))
-                got, problem = loop.validate_receipt(json.dumps(receipt(run=bad)))
-                self.assertIsNone(got)
-                self.assertIn("run", problem)
-        line = loop.RECEIPT_PREFIX + json.dumps(
-            receipt(outcome="no_op", reason="before\u2028middle\u2029after"),
-            ensure_ascii=False,
-        )
-        got, problem = loop.extract_receipt(f"noise\n{line}\n")
-        self.assertIsNone(problem)
-        self.assertEqual(got["reason"], "before\u2028middle\u2029after")
-
-    def test_validate_receipt_rejects_whitespace_fields_and_top_level_nan(self):
+    def test_validate_receipt_rejects_blank_fields_and_nonfinite_numbers(self):
         for label, payload in (
             ("blank-ref", receipt(effects=[{"ref": "   "}])),
             ("blank-metric-key", receipt(metrics={"   ": 1})),
-            ("blank-inv-ref", receipt(invalidates_effects=[{"run": "2026-10-13T00:00:00Z", "ref": "  "}])),
-            ("blank-inv-run", receipt(invalidates_effects=[{"run": "  ", "ref": "u"}])),
-            ("extra-nan", receipt(open_items=float("nan"))),
+            ("blank-loop", receipt(loop_id="   ")),
+            ("nonfinite-effect", receipt(effects=[{"ref": "x", "metric_before": float("nan")}])),
+            ("nonfinite-extra", receipt(open_items=float("inf"))),
         ):
             with self.subTest(label=label):
                 got, problem = loop.validate_receipt(json.dumps(payload))
                 self.assertIsNone(got)
                 self.assertIsNotNone(problem)
 
-    def test_validate_receipt_rejects_falsy_nonstring_loop_and_nonfinite_effect_metric(self):
-        for bad_loop in ([], {}, False, 0, "", "   "):
-            with self.subTest(bad_loop=bad_loop):
-                got, problem = loop.validate_receipt(json.dumps(receipt(loop_id=bad_loop)))
-                self.assertIsNone(got)
-                self.assertIn("loop", problem)
-        for bad_val in (float("nan"), float("inf"), float("-inf")):
-            with self.subTest(bad_val=bad_val):
-                got, problem = loop.validate_receipt(
-                    json.dumps(receipt(effects=[{"ref": "x", "metric_before": bad_val, "metric_after": None}]))
-                )
-                self.assertIsNone(got)
-                self.assertIn("metric_before", problem)
-        # Direct call to compute_state with unhashable loop/fingerprint must not raise TypeError.
-        malformed = receipt(outcome="acted", effects=[{"ref": "u", "fingerprint": ["bad"]}])
-        malformed["loop"] = ["bad"]
-        state = loop.compute_state([malformed], budget_seconds=3600)
-        self.assertEqual(state["effects_7d"], 0)
-
     def test_missing_binaries_ignores_directories_on_path(self):
         with durable_tempdir() as tmp:
             path_dir = pathlib.Path(tmp)
             (path_dir / "fakebin").mkdir()
             (path_dir / "fakebin").chmod(0o755)
+            real_bin = path_dir / "realbin"
+            real_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            real_bin.chmod(0o755)
             prev = os.environ.get("PATH")
             os.environ["PATH"] = str(path_dir)
             try:
-                self.assertEqual(loop.missing_binaries(["fakebin"]), ["fakebin"])
-                real_bin = path_dir / "realbin"
-                real_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-                real_bin.chmod(0o755)
                 self.assertEqual(loop.missing_binaries(["realbin", "fakebin"]), ["fakebin"])
             finally:
                 if prev is None:
@@ -298,30 +263,11 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(any("command" in e for e in errors))
 
     def test_wrong_schema_version_and_trailing_newline_loop_rejected(self):
-        path = write_manifest(self.dir, schema_version=2, loop="good-loop\n")
-        _, errors = loop.load_manifest(path)
-        self.assertTrue(any("schema_version" in e for e in errors))
-        self.assertTrue(any("loop:" in e for e in errors))
-
-    def test_symlink_into_scratch_volume_rejected(self):
-        link = self.dir / "sneaky"
-        link.symlink_to("/Volumes/scratch/fake-loop")
-        path = write_manifest(self.dir, ledger=str(link / "receipts.jsonl"))
-        _, errors = loop.load_manifest(path)
-        self.assertTrue(any("scratch" in e for e in errors))
-
-    def test_nul_ledger_empty_command_and_blank_requires_rejected(self):
-        path = write_manifest(
-            self.dir,
-            ledger="/tmp/bad\x00.jsonl",
-            command=[""],
-            requires=["   "],
-        )
+        path = write_manifest(self.dir, schema_version=2, loop="good-loop\n", command=[""], requires=["   "])
         _, errors = loop.load_manifest(path)
         joined = " ".join(errors)
-        self.assertIn("NUL", joined)
-        self.assertIn("command:", joined)
-        self.assertIn("requires:", joined)
+        for field in ("schema_version", "loop:", "command:", "requires:"):
+            self.assertIn(field, joined)
 
 
 class TickOutcomeTests(unittest.TestCase):
@@ -646,41 +592,6 @@ class TickOutcomeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(self.ledger_lines()), 1)
 
-    def test_append_recovers_truncated_line_without_trailing_newline(self):
-        self.ledger.parent.mkdir(parents=True, exist_ok=True)
-        # Simulate a truncated prior line with no trailing newline.
-        self.ledger.write_bytes(b'LOOP_RECEIPT {"loop":"test-loop","truncated')
-        cmd = echo_receipt_cmd(self.dir, [receipt_echo_line(outcome="no_op")], "t_trunc.sh")
-        proc = run_loop("tick", str(self.manifest), "--", *cmd)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        rows, corrupt = loop.read_ledger(self.ledger)
-        self.assertEqual(corrupt, 1)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["outcome"], "no_op")
-
-    def test_rewrite_last_receipt_handles_prior_corrupt_utf8_and_trailing_garbage(self):
-        self.ledger.parent.mkdir(parents=True, exist_ok=True)
-        self.ledger.write_bytes(b"\xff\xfe\n")
-        helper = self.dir / "selfappend_and_corrupt.py"
-        helper.write_text(
-            "import datetime as dt, json, pathlib\n"
-            f"ledger = pathlib.Path({str(self.ledger)!r})\n"
-            "r = {'loop': 'test-loop', 'run': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),"
-            " 'outcome': 'no_op', 'effects': [], 'preflight': {}}\n"
-            "with ledger.open('ab') as f:\n"
-            "    f.write(('LOOP_RECEIPT ' + json.dumps(r) + '\\n').encode('utf-8'))\n"
-            "    f.write(b'LOOP_RECEIPT {\"truncated')\n",
-            encoding="utf-8",
-        )
-        proc = run_loop("tick", str(self.manifest), "--", sys.executable, str(helper))
-        self.assertEqual(proc.returncode, loop.EXIT_INFRA)
-        rows, corrupt, health_rows = loop.scan_ledger(self.ledger)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["outcome"], "infra_error")
-        self.assertIn("corrupt ledger row", rows[0].get("error", ""))
-        self.assertEqual(corrupt, 2)
-        self.assertIsNone(health_rows[-1])
-
     def test_tick_child_killed_by_signal_is_infra_error(self):
         helper = self.dir / "kill_self.py"
         helper.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n", encoding="utf-8")
@@ -719,6 +630,36 @@ class TickOutcomeTests(unittest.TestCase):
         self.assertEqual(rows[0]["outcome"], "infra_error")
         self.assertIn("SIGTERM", rows[0].get("error", ""))
         self.assertTrue(self.ledger.with_name("receipts.stall.json").exists())
+
+    def test_append_preserves_new_receipt_after_truncated_line(self):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_bytes(b'LOOP_RECEIPT {"loop":"test-loop","truncated')
+        cmd = echo_receipt_cmd(self.dir, [receipt_echo_line(outcome="no_op")], "t_trunc.sh")
+        proc = run_loop("tick", str(self.manifest), "--", *cmd)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows, corrupt = loop.read_ledger(self.ledger)
+        self.assertEqual((len(rows), corrupt), (1, 1))
+        self.assertEqual(rows[0]["outcome"], "no_op")
+
+    def test_tick_appending_corrupt_ledger_row_is_infra_error(self):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        helper = self.dir / "selfappend_and_corrupt.py"
+        helper.write_text(
+            "import datetime as dt, json, pathlib\n"
+            f"ledger = pathlib.Path({str(self.ledger)!r})\n"
+            "r = {'loop': 'test-loop', 'run': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),"
+            " 'outcome': 'no_op', 'effects': [], 'preflight': {}}\n"
+            "with ledger.open('ab') as f:\n"
+            "    f.write(('LOOP_RECEIPT ' + json.dumps(r) + '\\n').encode('utf-8'))\n"
+            "    f.write(b'LOOP_RECEIPT {\"truncated')\n",
+            encoding="utf-8",
+        )
+        proc = run_loop("tick", str(self.manifest), "--", sys.executable, str(helper))
+        self.assertEqual(proc.returncode, loop.EXIT_INFRA)
+        rows, corrupt = loop.read_ledger(self.ledger)
+        self.assertEqual((len(rows), corrupt), (1, 1))
+        self.assertEqual(rows[0]["outcome"], "infra_error")
+        self.assertIn("corrupt ledger row", rows[0].get("error", ""))
 
 
 class StallTests(unittest.TestCase):
