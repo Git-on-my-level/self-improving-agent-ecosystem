@@ -8,6 +8,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import stat
 import subprocess
@@ -125,12 +126,12 @@ def minimal_event(event_id, kind, **overrides):
 
 
 def write_jsonl(path, rows):
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
 
 class MappingTests(unittest.TestCase):
     def test_schema_types_are_classified(self):
-        schema = json.loads(SCHEMA.read_text())
+        schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
         types = set(schema["properties"]["type"]["enum"])
         self.assertEqual(types, set(EXPECTED_EVENTS) | INTERMEDIATE)
         self.assertEqual(anx.EVENT_OUTCOMES, EXPECTED_EVENTS)
@@ -1255,10 +1256,10 @@ class ManifestTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def run_cli(self, *args):
+    def run_cli(self, *args, env=None):
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
-            text=True, capture_output=True, check=False,
+            text=True, encoding="utf-8", capture_output=True, check=False, env=env,
         )
 
     def test_dry_run_prints_json_argv_and_never_executes(self):
@@ -1485,13 +1486,13 @@ class CliTests(unittest.TestCase):
         self.assertEqual(flag(commands[0], "--every"), "30m")
 
     def test_publisher_does_not_build_a_shell_command(self):
-        source = SCRIPT.read_text()
+        source = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("shell=True", source)
         self.assertNotIn("os.system", source)
         self.assertNotIn("shlex", source)
 
     def test_docs_cover_the_mapping_and_are_linked(self):
-        doc = (ROOT / "docs" / "anx.md").read_text()
+        doc = (ROOT / "docs" / "anx.md").read_text(encoding="utf-8")
         for kind in set(EXPECTED_EVENTS) | INTERMEDIATE:
             self.assertIn(f"`{kind}`", doc)
         self.assertIn("candidate_accepted", doc)
@@ -1505,11 +1506,76 @@ class CliTests(unittest.TestCase):
         self.assertIn("`budget`", doc)
         self.assertIn("--strict", doc)
         self.assertIn("idempoten", doc.lower())
-        readme = (ROOT / "README.md").read_text()
-        guide = (ROOT / "docs" / "adoption-guide.md").read_text()
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        guide = (ROOT / "docs" / "adoption-guide.md").read_text(encoding="utf-8")
         self.assertIn("docs/anx.md", readme)
         self.assertIn("anx.md", guide)
         self.assertIn("hill-climb", doc)
+
+    def test_cli_outputs_utf8_under_c_locale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "utf8.jsonl"
+            row = minimal_event("event-unicode", "no_action", result={"status": "no_action", "reason": "é" * 281})
+            path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0")
+            result = self.run_cli("receipts", "--card", "card:x", "--input", str(path), env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            command = json.loads(result.stdout.strip())
+            self.assertEqual(flag(command, "--summary"), "é" * 280)
+
+    def test_invalid_utf8_and_bool_schema_version_fail_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bad_ledger = root / "bad.jsonl"
+            bad_ledger.write_bytes(b"\xff\xfe\n")
+            res1 = self.run_cli("receipts", "--card", "card:x", "--input", str(bad_ledger))
+            self.assertEqual(res1.returncode, 2)
+            self.assertNotIn("Traceback", res1.stderr)
+
+            bad_manifest = root / "bad-manifest.json"
+            bad_manifest.write_bytes(b"\xff\xfe")
+            res2 = self.run_cli("manifest", "--card", "card:x", "--manifest", str(bad_manifest))
+            self.assertEqual(res2.returncode, 2)
+            self.assertNotIn("Traceback", res2.stderr)
+
+            bool_manifest = root / "bool-manifest.json"
+            bool_manifest.write_text(json.dumps({
+                "schema_version": True,
+                "stop_rule": "stop",
+                "progress_budget_seconds": 60,
+                "cron": "@daily",
+            }), encoding="utf-8")
+            res3 = self.run_cli("manifest", "--card", "card:x", "--manifest", str(bool_manifest))
+            self.assertEqual(res3.returncode, 2)
+            self.assertIn("schema_version must be 1", res3.stderr)
+
+    def test_huge_int_objective_with_float_delta_and_non_executable_anx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ledger = root / "huge.jsonl"
+            ledger.write_text(json.dumps({
+                "tick": 1, "action": "accept", "objective": 10 ** 1000, "delta": 1.5,
+                "commit": "abc123", "note": "huge int",
+            }) + "\n", encoding="utf-8")
+            commands = anx.build_receipt_commands(
+                [ledger], card="card:x", goal_metric="score", since=None, loop="improve",
+                anx="anx", workspace=None,
+            )
+            self.assertEqual(len(commands), 1)
+            self.assertIsNone(flag(commands[0], "--score-before"))
+            self.assertEqual(flag(commands[0], "--score-after"), str(10 ** 1000))
+
+            non_exec = root / "not-executable"
+            non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+            res = self.run_cli(
+                "receipts", "--card", "card:x", "--input", str(ledger),
+                "--goal-metric", "score", "--loop", "improve",
+                "--anx", str(non_exec), "--apply",
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("cannot execute", res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
 
 
 if __name__ == "__main__":

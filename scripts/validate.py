@@ -51,6 +51,24 @@ class Findings:
         self.warnings.append(message)
 
 
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, int):
+        return True
+    return math.isfinite(value)
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(left[k], right[k]) for k in left)
+    return left == right
+
+
 def _type_matches(value: Any, expected: str) -> bool:
     if expected == "object": return isinstance(value, dict)
     if expected == "array": return isinstance(value, list)
@@ -58,7 +76,7 @@ def _type_matches(value: Any, expected: str) -> bool:
     if expected == "boolean": return isinstance(value, bool)
     if expected == "null": return value is None
     if expected == "integer": return isinstance(value, int) and not isinstance(value, bool)
-    if expected == "number": return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    if expected == "number": return _is_finite_number(value)
     return True
 
 
@@ -76,9 +94,9 @@ def validate_schema_instance(
         # Template tokens are checked by --allow-placeholders warnings, not pattern/const/enum.
         pass
     else:
-        if "const" in schema and value != schema["const"]:
+        if "const" in schema and not _json_equal(value, schema["const"]):
             findings.error(f"{path}: must equal {schema['const']!r}")
-        if "enum" in schema and value not in schema["enum"]:
+        if "enum" in schema and not any(_json_equal(value, item) for item in schema["enum"]):
             findings.error(f"{path}: invalid value {value!r}")
         if isinstance(value, str):
             if len(value) < int(schema.get("minLength", 0)):
@@ -89,7 +107,7 @@ def validate_schema_instance(
             if schema.get("format") == "date-time" and not parse_datetime(value):
                 findings.error(f"{path}: must be timezone-aware ISO-8601")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and "minimum" in schema:
-        if not math.isfinite(float(value)) or float(value) < float(schema["minimum"]):
+        if not _is_finite_number(value) or value < schema["minimum"]:
             findings.error(f"{path}: must be >= {schema['minimum']}")
     if isinstance(value, list):
         if len(value) < int(schema.get("minItems", 0)):
@@ -122,11 +140,11 @@ def validate_schema_instance(
 
 def load_json(path: pathlib.Path, findings: Findings) -> dict[str, Any] | None:
     try:
-        value = json.loads(path.read_text())
+        value = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         findings.error(f"missing {path.name}")
         return None
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         findings.error(f"cannot read {path.name}: {exc}")
         return None
     if not isinstance(value, dict):
@@ -146,7 +164,7 @@ def has_placeholder(value: Any) -> bool:
 
 
 def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholders: bool) -> None:
-    if data.get("schema_version") != 1:
+    if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != 1:
         findings.error("ecosystem.json schema_version must be 1")
     name = data.get("name")
     if name == "__ECOSYSTEM_NAME__" and allow_placeholders:
@@ -200,7 +218,13 @@ def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholde
         else:
             seen_loops.add(loop_id)
         schedule = loop.get("schedule", {})
-        if not isinstance(schedule, dict) or int(schedule.get("max_concurrency", 0)) < 1:
+        max_concurrency = schedule.get("max_concurrency", 0) if isinstance(schedule, dict) else 0
+        if (
+            not isinstance(schedule, dict)
+            or isinstance(max_concurrency, bool)
+            or not isinstance(max_concurrency, int)
+            or max_concurrency < 1
+        ):
             findings.error(f"{prefix} must set max_concurrency >= 1")
         evaluator = loop.get("evaluator")
         if not isinstance(evaluator, dict):
@@ -211,13 +235,16 @@ def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholde
                 findings.error(f"{prefix} evaluator needs at least one hard gate")
             if not evaluator.get("verifier"):
                 findings.error(f"{prefix} evaluator must declare an adversarial verifier")
-            if int(evaluator.get("minimum_samples", 0)) < 1:
+            min_samples = evaluator.get("minimum_samples", 0)
+            if isinstance(min_samples, bool) or not isinstance(min_samples, int) or min_samples < 1:
                 findings.error(f"{prefix} evaluator minimum_samples must be >= 1")
             if evaluator.get("attribution_required") is not True:
                 findings.warn(f"{prefix} does not fail closed on incomplete attribution")
-        for sensor in loop.get("sensors", []):
-            if isinstance(sensor, dict) and sensor.get("kind") == "agent":
-                findings.warn(f"{prefix} sensor {sensor.get('id', '?')} depends on an agent; prefer deterministic collection")
+        sensors = loop.get("sensors", [])
+        if isinstance(sensors, list):
+            for sensor in sensors:
+                if isinstance(sensor, dict) and sensor.get("kind") == "agent":
+                    findings.warn(f"{prefix} sensor {sensor.get('id', '?')} depends on an agent; prefer deterministic collection")
         budgets = loop.get("budgets")
         if not isinstance(budgets, dict) or "max_cost_per_day" not in budgets:
             findings.error(f"{prefix} must declare attempt and cost budgets")
@@ -225,11 +252,11 @@ def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholde
             message = f"{prefix} declares no progress_budget_seconds; liveness alone cannot detect a stuck loop"
             findings.error(message) if data.get("profile") == "live" else findings.warn(message)
         authority = loop.get("authority")
-        if authority in {"publish", "stage", "promote"} and not loop.get("promotion"):
+        if isinstance(authority, str) and authority in ("publish", "stage", "promote") and not loop.get("promotion"):
             findings.error(f"{prefix} has {authority} authority without a promotion contract")
 
     profile = data.get("profile", "project")
-    if profile not in {"local", "project", "live"}:
+    if not isinstance(profile, str) or profile not in ("local", "project", "live"):
         findings.error("ecosystem.json profile must be local, project, or live")
     state = data.get("state")
     if not isinstance(state, dict):
@@ -251,11 +278,12 @@ def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholde
 
 
 def validate_policy(data: dict[str, Any], findings: Findings, allow_placeholders: bool) -> None:
-    if data.get("schema_version") != 1:
+    if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != 1:
         findings.error("policy.json schema_version must be 1")
     if data.get("default") != "deny":
         findings.error("policy.json default must be deny")
-    human_only = set(data.get("human_only", []))
+    raw_human_only = data.get("human_only", [])
+    human_only = {item for item in raw_human_only if isinstance(item, str)} if isinstance(raw_human_only, list) else set()
     required = {
         "credential-change", "identity-change", "security-policy-change",
         "spending-limit-change", "irreversible-data-change", "policy-change",
@@ -264,6 +292,8 @@ def validate_policy(data: dict[str, Any], findings: Findings, allow_placeholders
     if missing:
         findings.error(f"policy.json human_only is missing: {', '.join(missing)}")
     policy_change = data.get("policy_change", {})
+    if not isinstance(policy_change, dict):
+        policy_change = {}
     if policy_change.get("requires_human_review") is not True:
         findings.error("policy changes must require human review")
     if policy_change.get("self_approval_forbidden") is not True:
@@ -273,25 +303,38 @@ def validate_policy(data: dict[str, Any], findings: Findings, allow_placeholders
 
 
 def parse_datetime(value: Any) -> bool:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value:
         return False
+    normalized = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
     try:
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = dt.datetime.fromisoformat(normalized)
     except ValueError:
         return False
     return parsed.tzinfo is not None
 
 
-def validate_events(path: pathlib.Path, manifest: dict[str, Any] | None, findings: Findings, allow_placeholders: bool) -> None:
+def validate_events(
+    path: pathlib.Path,
+    manifest: dict[str, Any] | None,
+    findings: Findings,
+    allow_placeholders: bool,
+    event_schema: dict[str, Any] | None = None,
+) -> None:
     manifest_name = manifest.get("name") if manifest else None
-    loops = {item.get("id"): item for item in (manifest or {}).get("loops", []) if isinstance(item, dict)}
-    roles = set((manifest or {}).get("roles", {}))
+    raw_loops = (manifest or {}).get("loops", [])
+    loops = {
+        item["id"]: item
+        for item in (raw_loops if isinstance(raw_loops, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    }
+    raw_roles = (manifest or {}).get("roles", {})
+    roles = set(raw_roles) if isinstance(raw_roles, dict) else set()
     try:
-        lines = path.read_text().splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         findings.error("missing events.jsonl")
         return
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         findings.error(f"cannot read events.jsonl: {exc}")
         return
     seen_events: set[str] = set()
@@ -303,6 +346,10 @@ def validate_events(path: pathlib.Path, manifest: dict[str, Any] | None, finding
         except json.JSONDecodeError as exc:
             findings.error(f"events.jsonl:{line_number}: invalid JSON: {exc}")
             continue
+        if event_schema is not None:
+            validate_schema_instance(
+                event, event_schema, f"events.jsonl:{line_number}", findings, allow_placeholders,
+            )
         if not isinstance(event, dict):
             findings.error(f"events.jsonl:{line_number}: event must be an object")
             continue
@@ -314,14 +361,16 @@ def validate_events(path: pathlib.Path, manifest: dict[str, Any] | None, finding
         else:
             seen_events.add(event_id)
         event_type = event.get("type")
-        if event_type not in EVENT_TYPES:
+        if not isinstance(event_type, str) or event_type not in EVENT_TYPES:
             findings.error(f"events.jsonl:{line_number}: unknown event type {event_type!r}")
         loop_id = event.get("loop")
-        if manifest and loop_id not in loops:
+        if manifest and (not isinstance(loop_id, str) or loop_id not in loops):
             findings.error(f"events.jsonl:{line_number}: unknown loop {loop_id!r}")
         actor = event.get("actor")
-        if isinstance(actor, dict) and manifest and actor.get("role") not in roles:
-            findings.error(f"events.jsonl:{line_number}: unknown actor role {actor.get('role')!r}")
+        if isinstance(actor, dict) and manifest:
+            actor_role = actor.get("role")
+            if not isinstance(actor_role, str) or actor_role not in roles:
+                findings.error(f"events.jsonl:{line_number}: unknown actor role {actor_role!r}")
         if not parse_datetime(event.get("occurred_at")):
             findings.error(f"events.jsonl:{line_number}: occurred_at must be timezone-aware ISO-8601")
         ecosystem = event.get("ecosystem")
@@ -329,7 +378,7 @@ def validate_events(path: pathlib.Path, manifest: dict[str, Any] | None, finding
             pass
         elif manifest_name and ecosystem != manifest_name:
             findings.error(f"events.jsonl:{line_number}: ecosystem does not match manifest")
-        if event_type in CANDIDATE_EVENTS and not event.get("candidate_id"):
+        if isinstance(event_type, str) and event_type in CANDIDATE_EVENTS and not event.get("candidate_id"):
             findings.error(f"events.jsonl:{line_number}: {event_type} requires candidate_id")
         if not event.get("idempotency_key"):
             findings.error(f"events.jsonl:{line_number}: missing idempotency_key")
@@ -340,25 +389,32 @@ def validate_events(path: pathlib.Path, manifest: dict[str, Any] | None, finding
             objective = result.get("objective")
             if result.get("correct") is not True:
                 findings.error(f"events.jsonl:{line_number}: accepted candidate must be correct")
-            mode = loops.get(event.get("loop"), {}).get("mode")
-            if mode == "rank" and (not isinstance(objective, (int, float)) or isinstance(objective, bool) or not math.isfinite(float(objective))):
+            mode = loops.get(loop_id, {}).get("mode") if isinstance(loop_id, str) else None
+            if mode == "rank" and not _is_finite_number(objective):
                 findings.error(f"events.jsonl:{line_number}: rank-mode accepted candidate needs finite objective")
-            if mode == "discover" and objective is not None and (not isinstance(objective, (int, float)) or isinstance(objective, bool) or not math.isfinite(float(objective))):
+            if mode == "discover" and objective is not None and not _is_finite_number(objective):
                 findings.error(f"events.jsonl:{line_number}: discover objective must be finite or null")
 
 
 def validate_schemas(repo_root: pathlib.Path, findings: Findings) -> None:
     for path in sorted((repo_root / "schemas").glob("*.json")):
         try:
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             findings.error(f"invalid schema {path.name}: {exc}")
             continue
-        if data.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
+        if not isinstance(data, dict) or data.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
             findings.error(f"schema {path.name} must use JSON Schema 2020-12")
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser()
     parser.add_argument("target", type=pathlib.Path, help="ecosystem directory")
     parser.add_argument("--allow-placeholders", action="store_true", help="validate repository templates")
@@ -370,28 +426,20 @@ def main() -> int:
     manifest = load_json(target / "ecosystem.json", findings)
     policy = load_json(target / "policy.json", findings)
     if manifest is not None:
-        schema = json.loads((repo_root / "schemas" / "ecosystem.schema.json").read_text())
+        schema = json.loads((repo_root / "schemas" / "ecosystem.schema.json").read_text(encoding="utf-8"))
         validate_schema_instance(manifest, schema, "ecosystem.json", findings, args.allow_placeholders)
         validate_manifest(manifest, findings, args.allow_placeholders)
     if policy is not None:
-        schema = json.loads((repo_root / "schemas" / "policy.schema.json").read_text())
+        schema = json.loads((repo_root / "schemas" / "policy.schema.json").read_text(encoding="utf-8"))
         validate_schema_instance(policy, schema, "policy.json", findings, args.allow_placeholders)
         validate_policy(policy, findings, args.allow_placeholders)
-    event_path = target / str((manifest or {}).get("state", {}).get("event_store", "events.jsonl"))
+    state = manifest.get("state") if isinstance(manifest, dict) else None
+    event_store = state.get("event_store") if isinstance(state, dict) else None
+    event_rel = event_store if isinstance(event_store, str) and event_store else "events.jsonl"
+    event_path = target / event_rel
     # Validate each event against the declared schema as well as cross-file invariants.
-    if event_path.exists():
-        event_schema = json.loads((repo_root / "schemas" / "event.schema.json").read_text())
-        for line_number, raw in enumerate(event_path.read_text().splitlines(), 1):
-            if not raw.strip():
-                continue
-            try:
-                event_value = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            validate_schema_instance(
-                event_value, event_schema, f"events.jsonl:{line_number}", findings, args.allow_placeholders,
-            )
-    validate_events(event_path, manifest, findings, args.allow_placeholders)
+    event_schema = json.loads((repo_root / "schemas" / "event.schema.json").read_text(encoding="utf-8"))
+    validate_events(event_path, manifest, findings, args.allow_placeholders, event_schema=event_schema)
 
     for message in findings.warnings:
         print(f"warning: {message}")

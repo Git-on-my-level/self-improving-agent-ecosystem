@@ -762,10 +762,15 @@ def avo_command(
         if action == "accept" and objective is not None:
             score_after = objective
             if delta is not None:
-                if isinstance(objective, int) and isinstance(delta, int):
-                    score_before = objective - delta
-                else:
-                    score_before = float(objective) - float(delta)
+                try:
+                    if isinstance(objective, int) and isinstance(delta, int):
+                        candidate_before: int | float = objective - delta
+                    else:
+                        candidate_before = float(objective) - float(delta)
+                except OverflowError:
+                    candidate_before = float("nan")
+                if is_finite_number(candidate_before):
+                    score_before = candidate_before
     summary = summarize(row.get("reason"), row.get("note"), fallback=f"{action} tick {tick}")
     if action == "accept" and correct is False:
         summary = keep_marker(summary, "not kept: correct is false")
@@ -892,7 +897,7 @@ def classify(obj: dict[str, Any], hint: str | None) -> str | None:
 def load_rows(path: pathlib.Path, *, strict: bool) -> list[tuple[int, str, dict[str, Any]]]:
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise PublishError(f"cannot read {path}: {exc}") from exc
     rows: list[tuple[int, str, dict[str, Any]]] = []
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -1065,13 +1070,13 @@ def build_receipt_commands(
 def load_manifest(path: pathlib.Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise PublishError(f"cannot read {path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise PublishError(f"{path}: invalid JSON ({exc.msg})") from exc
     if not isinstance(data, dict):
         raise PublishError(f"{path}: manifest must be a JSON object")
-    if data.get("schema_version") != 1:
+    if isinstance(data.get("schema_version"), bool) or data.get("schema_version") != 1:
         raise PublishError(f"{path}: schema_version must be 1")
     stop = data.get("stop_rule")
     if not isinstance(stop, str) or not stop.strip():
@@ -1157,6 +1162,9 @@ def emit(commands: list[list[str]], *, apply: bool) -> int:
         except FileNotFoundError:
             print(f"anx binary not found: {command[0]}", file=sys.stderr)
             return 1
+        except OSError as exc:
+            print(f"cannot execute {command[0]}: {exc}", file=sys.stderr)
+            return 1
         if completed.returncode != 0:
             return completed.returncode
     return 0
@@ -1213,7 +1221,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,17 +20,23 @@ class ValidateTests(unittest.TestCase):
         target = root / "example-system"
         subprocess.check_call([str(INITIALIZER), str(target), "example-system"])
         ecosystem_path = target / "ecosystem.json"
-        ecosystem = json.loads(ecosystem_path.read_text())
+        ecosystem = json.loads(ecosystem_path.read_text(encoding="utf-8"))
         ecosystem["owner"] = "test-owner"
         ecosystem["state"]["offsite_backup"] = "test-backup"
         ecosystem["health"]["deadman"] = "test-external-deadman"
-        ecosystem_path.write_text(json.dumps(ecosystem, indent=2) + "\n")
+        ecosystem_path.write_text(json.dumps(ecosystem, indent=2) + "\n", encoding="utf-8")
         return target
+
+    def run_validator(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(VALIDATOR), *args],
+            text=True, encoding="utf-8", capture_output=True, env=env,
+        )
 
     def test_initialized_scaffold_is_valid(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = self.initialized(pathlib.Path(tmp))
-            result = subprocess.run([sys.executable, str(VALIDATOR), str(target)], text=True, capture_output=True)
+            result = self.run_validator(str(target))
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
     def test_duplicate_role_state_root_is_rejected(self) -> None:
@@ -192,10 +198,156 @@ class ValidateTests(unittest.TestCase):
                 "--ecosystem", str(target / "ecosystem.json"), "--loop", "improve",
                 "--evaluator-revision", "eval-v1", "--output", str(output),
             ])
-            event = json.loads(output.read_text())
+            event = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual(event["type"], "candidate_failed")
             self.assertEqual(event["result"]["status"], "failed")
             self.assertEqual(event["occurred_at"], "2026-02-03T04:05:06Z")
+
+    def test_validator_handles_utf8_under_c_locale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.initialized(pathlib.Path(tmp))
+            eco_path = target / "ecosystem.json"
+            eco = json.loads(eco_path.read_text(encoding="utf-8"))
+            eco["description"] = "UTF-8 — café loop"
+            eco_path.write_text(json.dumps(eco, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0")
+            result = self.run_validator(str(target), env=env)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_validator_rejects_invalid_utf8_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.initialized(pathlib.Path(tmp))
+            (target / "events.jsonl").write_bytes(b"\xff\xfe\n")
+            result = self.run_validator(str(target))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("cannot read events.jsonl", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+    def test_schema_const_rejects_boolean_for_integer_and_vice_versa(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.initialized(pathlib.Path(tmp))
+            eco_path = target / "ecosystem.json"
+            eco = json.loads(eco_path.read_text(encoding="utf-8"))
+            eco["schema_version"] = True
+            eco_path.write_text(json.dumps(eco), encoding="utf-8")
+            pol_path = target / "policy.json"
+            pol = json.loads(pol_path.read_text(encoding="utf-8"))
+            pol["policy_change"]["requires_human_review"] = 1
+            pol_path.write_text(json.dumps(pol), encoding="utf-8")
+            result = self.run_validator(str(target))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("ecosystem.json.schema_version: must equal 1", result.stderr)
+            self.assertIn("policy.json.policy_change.requires_human_review: must equal True", result.stderr)
+
+    def test_malformed_types_and_huge_int_do_not_crash_validator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.initialized(pathlib.Path(tmp))
+            eco_path = target / "ecosystem.json"
+            eco = json.loads(eco_path.read_text(encoding="utf-8"))
+            eco["state"] = None
+            eco["loops"][0]["schedule"]["max_concurrency"] = "bad"
+            eco["loops"][0]["evaluator"]["minimum_samples"] = True
+            eco["loops"][0]["sensors"] = None
+            eco_path.write_text(json.dumps(eco), encoding="utf-8")
+            pol_path = target / "policy.json"
+            pol = json.loads(pol_path.read_text(encoding="utf-8"))
+            pol["human_only"] = [{"nested": 1}]
+            pol["policy_change"] = None
+            pol_path.write_text(json.dumps(pol), encoding="utf-8")
+            event_path = target / "events.jsonl"
+            event = json.loads(event_path.read_text(encoding="utf-8"))
+            event["type"] = ["unhashable"]
+            event["loop"] = ["unhashable"]
+            event["actor"]["role"] = ["unhashable"]
+            event_path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+            result = self.run_validator(str(target))
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("Traceback", result.stderr)
+
+            # Huge integer objective must not trigger float OverflowError.
+            target2 = self.initialized(pathlib.Path(tmp) / "huge")
+            ev2_path = target2 / "events.jsonl"
+            ev2 = json.loads(ev2_path.read_text(encoding="utf-8"))
+            ev2.update({"event_id": "accepted-huge", "type": "candidate_accepted", "candidate_id": "c1"})
+            ev2["result"].update({"correct": True, "objective": 10 ** 1000})
+            ev2_path.write_text(json.dumps(ev2) + "\n", encoding="utf-8")
+            res2 = self.run_validator(str(target2))
+            self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+
+    def test_avo_bridge_rejects_traversal_symlinks_and_bad_ticks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            target = self.initialized(base)
+            avo = base / "avo"
+            run = avo / "runs" / "000001"
+            run.mkdir(parents=True)
+            outside = base / "secret.json"
+            outside.write_text('{"secret": true}\n', encoding="utf-8")
+            (run / "score.json").symlink_to(outside)
+
+            for label, row in (
+                ("escape", {"tick": 1, "action": "accept", "run_dir": "../outside"}),
+                ("absolute", {"tick": 1, "action": "accept", "run_dir": str(base)}),
+                ("symlink", {"tick": 1, "action": "accept", "run_dir": "runs/000001"}),
+                ("bool-tick", {"tick": True, "action": "accept"}),
+            ):
+                with self.subTest(label=label):
+                    ledger = avo / f"{label}.jsonl"
+                    ledger.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                    out = target / f"{label}.out.jsonl"
+                    proc = subprocess.run(
+                        [
+                            sys.executable, str(BRIDGE), "--ledger", str(ledger),
+                            "--ecosystem", str(target / "ecosystem.json"), "--loop", "improve",
+                            "--evaluator-revision", "eval-v1", "--output", str(out),
+                        ],
+                        text=True, encoding="utf-8", capture_output=True,
+                    )
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertFalse(out.exists())
+
+    def test_avo_bridge_handles_utf8_under_c_locale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            target = self.initialized(base)
+            avo = base / "avo"
+            avo.mkdir()
+            ledger = avo / "ledger.jsonl"
+            ledger.write_text(json.dumps({
+                "tick": 1, "action": "accept", "correct": True, "objective": 2,
+                "note": "café — faster", "diff_hash": "aaa111", "metrics": {},
+            }, ensure_ascii=False) + "\n", encoding="utf-8")
+            out = target / "utf8.jsonl"
+            env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(BRIDGE), "--ledger", str(ledger),
+                    "--ecosystem", str(target / "ecosystem.json"), "--loop", "improve",
+                    "--evaluator-revision", "eval-v1", "--output", str(out),
+                ],
+                text=True, encoding="utf-8", capture_output=True, env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            event = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(event["result"]["reason"], "café — faster")
+
+    def test_init_ecosystem_rejects_multiline_name_and_file_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bad = subprocess.run(
+                [str(INITIALIZER), str(root / "eco"), "good-name\ninjected"],
+                text=True, encoding="utf-8", capture_output=True,
+            )
+            self.assertEqual(bad.returncode, 2)
+            file_target = root / "not-a-dir"
+            file_target.write_text("occupied", encoding="utf-8")
+            bad_target = subprocess.run(
+                [str(INITIALIZER), str(file_target), "good-name"],
+                text=True, encoding="utf-8", capture_output=True,
+            )
+            self.assertEqual(bad_target.returncode, 1)
+            self.assertIn("non-directory", bad_target.stderr)
 
 
 if __name__ == "__main__":

@@ -20,8 +20,15 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+case "$ref" in
+  -*) echo "invalid --ref: must not start with '-'" >&2; exit 2 ;;
+esac
+
 command -v git >/dev/null 2>&1 || { echo "git is required" >&2; exit 2; }
-[ ! -e "$prefix" ] || { echo "refusing to overwrite existing path: $prefix" >&2; exit 1; }
+if [ -e "$prefix" ] || [ -L "$prefix" ]; then
+  echo "refusing to overwrite existing path: $prefix" >&2
+  exit 1
+fi
 
 parent=$(dirname "$prefix")
 mkdir -p "$parent"
@@ -32,11 +39,11 @@ cleanup() {
 trap cleanup 0 HUP INT TERM
 
 if [ -z "$ref" ]; then
-  git clone --depth 1 "$repo" "$tmp/repo"
+  git clone --depth 1 -- "$repo" "$tmp/repo"
   source_desc="latest default branch ($(git -C "$tmp/repo" rev-parse --abbrev-ref HEAD))"
 else
-  git clone --filter=blob:none --no-checkout "$repo" "$tmp/repo"
-  if ! git -C "$tmp/repo" fetch --depth 1 origin "$ref"; then
+  git clone --filter=blob:none --no-checkout -- "$repo" "$tmp/repo"
+  if ! git -C "$tmp/repo" fetch --depth 1 origin -- "$ref"; then
     echo "unable to fetch requested AVO-lite ref: $ref" >&2
     exit 1
   fi
@@ -46,9 +53,11 @@ fi
 actual=$(git -C "$tmp/repo" rev-parse HEAD)
 
 case "$ref" in
+  *[!0-9a-fA-F]*) ;;
   [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*)
+    ref_lc=$(printf '%s' "$ref" | tr 'A-F' 'a-f')
     case "$actual" in
-      "$ref"*) ;;
+      "$ref_lc"*) ;;
       *) echo "fetched commit $actual does not match requested $ref" >&2; exit 1 ;;
     esac
     ;;
