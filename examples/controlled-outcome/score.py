@@ -10,6 +10,14 @@ import sys
 
 
 MINIMUM_SAMPLES = 20
+BOOL_FIELDS = ("tests_passed", "attribution_complete", "eligible_identity_verified")
+INT_FIELDS = (
+    "substantive_actions",
+    "candidate_successes",
+    "candidate_opportunities",
+    "baseline_successes",
+    "baseline_opportunities",
+)
 
 
 def result(correct: bool, objective: float | None, note: str, **metrics: object) -> dict[str, object]:
@@ -22,40 +30,18 @@ def result(correct: bool, objective: float | None, note: str, **metrics: object)
     }
 
 
-def _configure_utf8_stdio() -> None:
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-
-
 def score(candidate: pathlib.Path) -> dict[str, object]:
     data = json.loads((candidate / "observation.json").read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("observation.json must contain a JSON object")
 
-    required = {
-        "tests_passed",
-        "attribution_complete",
-        "eligible_identity_verified",
-        "substantive_actions",
-        "candidate_successes",
-        "candidate_opportunities",
-        "baseline_successes",
-        "baseline_opportunities",
-    }
-    missing = sorted(required - data.keys())
+    missing = sorted((set(BOOL_FIELDS) | set(INT_FIELDS)) - data.keys())
     if missing:
         return result(False, None, f"missing fields: {', '.join(missing)}", missing=missing)
-    for field in ("tests_passed", "attribution_complete", "eligible_identity_verified"):
+    for field in BOOL_FIELDS:
         if not isinstance(data[field], bool):
             return result(False, None, f"{field} must be boolean")
-    for field in (
-        "substantive_actions",
-        "candidate_successes",
-        "candidate_opportunities",
-        "baseline_successes",
-        "baseline_opportunities",
-    ):
+    for field in INT_FIELDS:
         if isinstance(data[field], bool) or not isinstance(data[field], int):
             return result(False, None, f"{field} must be integer")
     if not data["tests_passed"]:
@@ -67,19 +53,14 @@ def score(candidate: pathlib.Path) -> dict[str, object]:
     if data["substantive_actions"] <= 0:
         return result(False, None, "no substantive candidate action")
 
-    candidate_n = data["candidate_opportunities"]
-    baseline_n = data["baseline_opportunities"]
+    candidate_n, baseline_n = data["candidate_opportunities"], data["baseline_opportunities"]
     if candidate_n < MINIMUM_SAMPLES or baseline_n < MINIMUM_SAMPLES:
         return result(
-            False,
-            None,
-            "insufficient treatment or control sample",
-            candidate_samples=candidate_n,
-            baseline_samples=baseline_n,
+            False, None, "insufficient treatment or control sample",
+            candidate_samples=candidate_n, baseline_samples=baseline_n,
         )
 
-    candidate_successes = data["candidate_successes"]
-    baseline_successes = data["baseline_successes"]
+    candidate_successes, baseline_successes = data["candidate_successes"], data["baseline_successes"]
     if not (0 <= candidate_successes <= candidate_n and 0 <= baseline_successes <= baseline_n):
         return result(False, None, "success count exceeds its fixed opportunity count")
 
@@ -89,20 +70,14 @@ def score(candidate: pathlib.Path) -> dict[str, object]:
     if not math.isfinite(objective):
         return result(False, None, "objective is non-finite")
     return result(
-        True,
-        objective,
-        "incremental attributed success rate",
-        candidate_rate=candidate_rate,
-        baseline_rate=baseline_rate,
-        candidate_samples=candidate_n,
-        baseline_samples=baseline_n,
-        attribution_complete=True,
-        substantive_actions=data["substantive_actions"],
+        True, objective, "incremental attributed success rate",
+        candidate_rate=candidate_rate, baseline_rate=baseline_rate,
+        candidate_samples=candidate_n, baseline_samples=baseline_n,
+        attribution_complete=True, substantive_actions=data["substantive_actions"],
     )
 
 
 def main() -> int:
-    _configure_utf8_stdio()
     if len(sys.argv) != 2:
         print("usage: score.py CANDIDATE_DIR", file=sys.stderr)
         return 2
