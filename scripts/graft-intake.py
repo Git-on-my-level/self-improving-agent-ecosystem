@@ -324,8 +324,15 @@ def run_intake(
             _atomic_write(out_path, json.dumps(candidate, indent=2, allow_nan=False) + "\n")
             if event_path is not None and event is not None:
                 event_path.parent.mkdir(parents=True, exist_ok=True)
-                with event_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(event, allow_nan=False) + "\n")
+                payload = (json.dumps(event, allow_nan=False) + "\n").encode("utf-8")
+                with event_path.open("a+b") as handle:
+                    handle.seek(0, os.SEEK_END)
+                    if handle.tell() > 0:
+                        handle.seek(-1, os.SEEK_END)
+                        if handle.read(1) != b"\n":
+                            payload = b"\n" + payload
+                        handle.seek(0, os.SEEK_END)
+                    handle.write(payload)
         except OSError as exc:
             raise IntakeError(f"cannot write intake output: {exc}")
     except IntakeError as exc:

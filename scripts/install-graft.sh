@@ -77,6 +77,13 @@ if [ -L "$tmp/repo/$subdir" ] || [ ! -d "$tmp/repo/$subdir" ] || [ ! -f "$tmp/re
   exit 1
 fi
 
+repo_real=$(CDPATH='' cd -- "$tmp/repo" && pwd -P)
+subdir_real=$(CDPATH='' cd -- "$tmp/repo/$subdir" && pwd -P)
+case "$subdir_real" in
+  "$repo_real"|"$repo_real"/*) ;;
+  *) echo "subdir escapes repository root: $subdir" >&2; exit 1 ;;
+esac
+
 mkdir -- "$tmp/stage"
 # Copy declared pack content only: data files, never permissions, never hooks.
 cp -RP -- "$tmp/repo/$subdir/." "$tmp/stage/"

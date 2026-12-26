@@ -631,6 +631,36 @@ class TickOutcomeTests(unittest.TestCase):
         self.assertIn("SIGTERM", rows[0].get("error", ""))
         self.assertTrue(self.ledger.with_name("receipts.stall.json").exists())
 
+    def test_append_preserves_new_receipt_after_truncated_line(self):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_bytes(b'LOOP_RECEIPT {"loop":"test-loop","truncated')
+        cmd = echo_receipt_cmd(self.dir, [receipt_echo_line(outcome="no_op")], "t_trunc.sh")
+        proc = run_loop("tick", str(self.manifest), "--", *cmd)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows, corrupt = loop.read_ledger(self.ledger)
+        self.assertEqual((len(rows), corrupt), (1, 1))
+        self.assertEqual(rows[0]["outcome"], "no_op")
+
+    def test_tick_appending_corrupt_ledger_row_is_infra_error(self):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        helper = self.dir / "selfappend_and_corrupt.py"
+        helper.write_text(
+            "import datetime as dt, json, pathlib\n"
+            f"ledger = pathlib.Path({str(self.ledger)!r})\n"
+            "r = {'loop': 'test-loop', 'run': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),"
+            " 'outcome': 'no_op', 'effects': [], 'preflight': {}}\n"
+            "with ledger.open('ab') as f:\n"
+            "    f.write(('LOOP_RECEIPT ' + json.dumps(r) + '\\n').encode('utf-8'))\n"
+            "    f.write(b'LOOP_RECEIPT {\"truncated')\n",
+            encoding="utf-8",
+        )
+        proc = run_loop("tick", str(self.manifest), "--", sys.executable, str(helper))
+        self.assertEqual(proc.returncode, loop.EXIT_INFRA)
+        rows, corrupt = loop.read_ledger(self.ledger)
+        self.assertEqual((len(rows), corrupt), (1, 1))
+        self.assertEqual(rows[0]["outcome"], "infra_error")
+        self.assertIn("corrupt ledger row", rows[0].get("error", ""))
+
 
 class StallTests(unittest.TestCase):
     def setUp(self):

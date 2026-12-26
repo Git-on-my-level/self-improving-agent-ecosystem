@@ -10,6 +10,9 @@ target=$1
 name=$2
 profile=${3:-project}
 [ -n "$target" ] || { echo "target directory must be nonempty" >&2; exit 2; }
+while [ "${target%/}" != "$target" ] && [ "$target" != "/" ]; do
+  target=${target%/}
+done
 case "$profile" in local|project|live) ;; *) echo "profile must be local, project, or live" >&2; exit 2;; esac
 if [ "$(printf '%s\n' "$name" | wc -l | tr -d ' ')" -ne 1 ] || ! printf '%s\n' "$name" | LC_ALL=C grep -Eq '^[a-z][a-z0-9-]{1,62}$'; then
   echo "ecosystem name must be lowercase kebab-case" >&2

@@ -379,7 +379,20 @@ class GraftIntakeTests(unittest.TestCase):
         )
         self.assertEqual(bad_subdir.returncode, 2)
 
-    def test_unreferenced_invalid_fixture_is_rejected(self) -> None:
+        outside = write_pack(self.root / "outside-src")
+        (pack / "escape-link").symlink_to(outside.parent)
+        subprocess.run(["git", "-C", str(pack), "add", "escape-link"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(pack), "commit", "-m", "add symlink"], check=True, capture_output=True, env=git_env)
+        sha2 = subprocess.check_output(["git", "-C", str(pack), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+        sym_subdir = subprocess.run(
+            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha2,
+             "--prefix", str(install_base / "bad-sym"), "--subdir", "escape-link/pack"],
+            capture_output=True, text=True, encoding="utf-8", env=git_env,
+        )
+        self.assertEqual(sym_subdir.returncode, 1)
+        self.assertIn("escapes", sym_subdir.stderr)
+
+    def test_unreferenced_invalid_fixture_and_newline_safe_event_append(self) -> None:
         pack = write_pack(
             self.root / "u",
             artifacts={"SKILL.md": b"# Practice\n", "fixtures/unreferenced.json": b"{broken"},
@@ -388,6 +401,18 @@ class GraftIntakeTests(unittest.TestCase):
         res = run_intake(pack, self.root / "u-out.json")
         self.assertEqual(res.returncode, 1)
         self.assertIn("not valid JSON", res.stderr)
+
+        events = self.root / "no-nl-events.jsonl"
+        events.write_text('{"existing":1}', encoding="utf-8")
+        ok = run_intake(
+            self.valid_pack(), self.root / "ok-out.json",
+            "--event", str(events), "--ecosystem", "demo", "--loop", "main-loop",
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        lines = events.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[0]), {"existing": 1})
+        self.assertEqual(json.loads(lines[1])["type"], "pack_intake_recorded")
 
 
 if __name__ == "__main__":

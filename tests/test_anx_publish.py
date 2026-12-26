@@ -1577,6 +1577,13 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(bad.returncode, 2)
                     self.assertIn("--goal-metric", bad.stderr)
 
+            cmds = anx.build_manifest_commands(
+                FIXTURES / "manifest.json",
+                card="card:x", every=None, goal_metric="reads", direction="down",
+                target="9007199254740993", baseline="0", unit="reads", anx="anx", workspace=None,
+            )
+            self.assertEqual(flag(cmds[1], "--target"), "9007199254740993")
+
 
 if __name__ == "__main__":
     unittest.main()

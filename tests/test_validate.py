@@ -300,6 +300,14 @@ class ValidateTests(unittest.TestCase):
             (hidden_dir / ".keep").write_text("", encoding="utf-8")
             self.assertEqual(subprocess.run([str(INITIALIZER), str(hidden_dir), "good-name"], capture_output=True).returncode, 1)
 
+            real_dir = root / "real-dir"
+            real_dir.mkdir()
+            sym_dir = root / "sym-dir"
+            sym_dir.symlink_to(real_dir)
+            sym_res = subprocess.run([str(INITIALIZER), str(sym_dir) + "/", "good-name"], text=True, capture_output=True)
+            self.assertEqual(sym_res.returncode, 1)
+            self.assertIn("symlink", sym_res.stderr)
+
             target = self.initialized(root)
             for rel in (
                 "sensors/collect.sh", "adapters/agent.sh",

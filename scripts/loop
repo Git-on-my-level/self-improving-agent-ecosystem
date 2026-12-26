@@ -415,9 +415,15 @@ def read_ledger(ledger_path):
 
 def append_receipt(ledger_path, receipt):
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    line = RECEIPT_PREFIX + json.dumps(receipt, separators=(",", ":"), allow_nan=False) + "\n"
-    with ledger_path.open("a", encoding="utf-8") as handle:
-        handle.write(line)
+    payload = (RECEIPT_PREFIX + json.dumps(receipt, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    with ledger_path.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() > 0:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                payload = b"\n" + payload
+            handle.seek(0, os.SEEK_END)
+        handle.write(payload)
 
 
 def rewrite_last_receipt(ledger_path, receipt):
@@ -690,7 +696,8 @@ def cmd_tick(argv):
         record_stall(manifest, ledger)
         return EXIT_MISSING_BIN
 
-    prior_count = len(read_ledger(ledger)[0])
+    prior_rows, prior_corrupt = read_ledger(ledger)
+    prior_count = len(prior_rows)
     interrupted_by = None
     with tempfile.TemporaryDirectory(prefix="looptick-") as tmpdir:
         out_path, err_path = pathlib.Path(tmpdir) / "stdout", pathlib.Path(tmpdir) / "stderr"
@@ -733,25 +740,30 @@ def cmd_tick(argv):
     _forward_bytes(sys.stdout, out_bytes)
 
     receipt, problem = extract_receipt(out_bytes.decode("utf-8", errors="replace"))
-    rows, _ = read_ledger(ledger)
+    rows, corrupt = read_ledger(ledger)
+    corrupt_added = corrupt > prior_corrupt
     failed_run = returncode != 0 or interrupted_by is not None
+    failed = failed_run or corrupt_added
     failure_label = f"interrupted by {interrupted_by}" if interrupted_by else f"tick exited {returncode}"
+    detail = failure_label if failed_run else "tick appended corrupt ledger row"
     if receipt is not None:
         raw_receipt = dict(receipt)
         receipt.setdefault("loop", manifest["loop"])
         already_appended = len(rows) > prior_count and rows[-1] in (receipt, raw_receipt)
-        if failed_run:
-            receipt = _mark_failed(receipt, failure_label)
+        if failed:
+            receipt = _mark_failed(receipt, detail)
         if not already_appended:
             append_receipt(ledger, receipt)
-        elif failed_run:
+        elif failed:
             rewrite_last_receipt(ledger, receipt)
     elif len(rows) > prior_count and problem == "no LOOP_RECEIPT line on stdout":
-        receipt = _mark_failed(rows[-1], failure_label) if failed_run else rows[-1]
-        if failed_run:
+        receipt = _mark_failed(rows[-1], detail) if failed else rows[-1]
+        if failed:
             rewrite_last_receipt(ledger, receipt)
     else:
         reason = problem if problem != "no LOOP_RECEIPT line on stdout" else "no receipt and no fresh ledger row"
+        if corrupt_added and problem == "no LOOP_RECEIPT line on stdout":
+            reason = "tick appended corrupt ledger row"
         if interrupted_by:
             reason = f"interrupted by {interrupted_by}: {reason}"
         elif returncode != 0:
@@ -762,7 +774,7 @@ def cmd_tick(argv):
         return EXIT_INFRA
 
     record_stall(manifest, ledger)
-    return EXIT_INFRA if (receipt.get("outcome") == "infra_error" or failed_run) else EXIT_OK
+    return EXIT_INFRA if (receipt.get("outcome") == "infra_error" or failed) else EXIT_OK
 
 
 def record_stall(manifest, ledger):

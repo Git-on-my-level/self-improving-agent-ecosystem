@@ -805,9 +805,12 @@ def load_manifest(path: pathlib.Path) -> dict[str, Any]:
 
 
 def canonical_flag_number(value: str, flag: str) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if re.fullmatch(r"[+-]?[0-9]+", text):
+        return str(int(text, 10))
     try:
-        number = float(value.strip())
-    except (AttributeError, ValueError) as exc:
+        number = float(text)
+    except ValueError as exc:
         raise PublishError(f"{flag} must be a finite number") from exc
     if not math.isfinite(number):
         raise PublishError(f"{flag} must be a finite number")
