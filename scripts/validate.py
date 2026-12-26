@@ -252,11 +252,11 @@ def validate_manifest(data: dict[str, Any], findings: Findings, allow_placeholde
             message = f"{prefix} declares no progress_budget_seconds; liveness alone cannot detect a stuck loop"
             findings.error(message) if data.get("profile") == "live" else findings.warn(message)
         authority = loop.get("authority")
-        if authority in {"publish", "stage", "promote"} and not loop.get("promotion"):
+        if isinstance(authority, str) and authority in ("publish", "stage", "promote") and not loop.get("promotion"):
             findings.error(f"{prefix} has {authority} authority without a promotion contract")
 
     profile = data.get("profile", "project")
-    if profile not in {"local", "project", "live"}:
+    if not isinstance(profile, str) or profile not in ("local", "project", "live"):
         findings.error("ecosystem.json profile must be local, project, or live")
     state = data.get("state")
     if not isinstance(state, dict):

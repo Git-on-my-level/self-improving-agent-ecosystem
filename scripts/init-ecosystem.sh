@@ -18,8 +18,8 @@ fi
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(dirname "$script_dir")
 
-if [ -L "$target" ] && [ ! -d "$target" ]; then
-  echo "refusing to write into non-directory target: $target" >&2
+if [ -L "$target" ]; then
+  echo "refusing to write into symlink target: $target" >&2
   exit 1
 fi
 if [ -e "$target" ] && [ ! -d "$target" ]; then
@@ -38,7 +38,7 @@ for file in ecosystem.json policy.json events.jsonl README.md MISSION.md; do
   sed "s/__ECOSYSTEM_NAME__/$name/g" "$repo_root/templates/$file" > "$target/$file"
 done
 python3 - "$target/ecosystem.json" "$profile" <<'PY'
-import json, os, pathlib, sys, tempfile
+import json, os, pathlib, stat, sys, tempfile
 path = pathlib.Path(sys.argv[1]); profile = sys.argv[2]
 data = json.loads(path.read_text(encoding="utf-8")); data["profile"] = profile
 if profile == "local":
@@ -48,12 +48,19 @@ elif profile == "live":
     # Keep explicit fail-closed placeholders so validation forces operators to replace them.
     data["state"]["offsite_backup"] = "declare-before-unattended-use"
     data["health"]["deadman"] = "declare-external-observer-before-unattended-use"
+if path.exists():
+    mode = stat.S_IMODE(path.stat().st_mode)
+else:
+    umask = os.umask(0)
+    os.umask(umask)
+    mode = 0o666 & ~umask
 fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(data, indent=2) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
+    os.chmod(tmp_name, mode)
     os.replace(tmp_name, path)
 except BaseException:
     try:
