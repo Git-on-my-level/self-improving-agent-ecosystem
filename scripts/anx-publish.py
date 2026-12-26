@@ -92,6 +92,7 @@ _AVO_PLACEHOLDER_DIFFS = frozenset({"", "none", "baseline", "rebaseline"})
 
 _DURATION_RE = re.compile(r"^[1-9][0-9]*[smhd]$")
 _ISO_TZ_FIX_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_ASCII_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
 _TYPED_REF_RE = re.compile(r"^[a-z][a-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9._~:/?#@!$&'()*+,;=%-]*$")
 # ANX metric names are 1–120 characters: a lowercase letter, then [a-z0-9_.-].
 _ANX_METRIC_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,119}$")
@@ -119,13 +120,15 @@ def parse_time(value: Any) -> dt.datetime | None:
         return None
     text = value.strip()
     normalized = _ISO_TZ_FIX_RE.sub(r"\1:\2", text)
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
     try:
-        parsed = dt.datetime.fromisoformat(normalized.replace("Z", "+00:00").replace("z", "+00:00"))
-    except ValueError:
+        parsed = dt.datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
 
 
 def has_zone(value: str) -> bool:
@@ -187,6 +190,7 @@ def valid_metric_name(name: Any) -> bool:
         and "\n" not in name
         and "\r" not in name
         and "\t" not in name
+        and "\x00" not in name
     )
 
 
@@ -237,7 +241,7 @@ def safe_ref(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     text = value.strip()
-    if not text or any(char in text for char in "\n\r\t "):
+    if not text or any(char in text for char in "\n\r\t \x00"):
         return None
     lower = text.lower()
     if lower.startswith(("https://", "http://")):
@@ -254,7 +258,7 @@ def safe_ref(value: Any) -> str | None:
 
 def bound_flag(name: str, value: str) -> str:
     """One argv token, so a value that looks like ``--timeout=...`` stays a value."""
-    if any(char in value for char in "\n\r"):
+    if any(char in value for char in "\n\r\x00"):
         raise PublishError(f"{name} must be a single line")
     return f"{name}={value}"
 
@@ -264,7 +268,7 @@ def positional_ref(value: str, label: str) -> str:
         not isinstance(value, str)
         or not value.strip()
         or value != value.strip()
-        or any(char in value for char in "\n\r\t")
+        or any(char in value for char in "\n\r\t\x00")
         or value.startswith("-")
     ):
         raise PublishError(f"{label} must be a single-line ref that does not start with '-'")
@@ -393,10 +397,16 @@ def derive_every(cron: Any) -> str | None:
 
 
 def with_anx(anx: str, workspace: str | None, tail: list[str]) -> list[str]:
+    if not isinstance(anx, str) or not anx.strip() or any(char in anx for char in "\n\r\x00"):
+        raise PublishError("--anx must be a single-line nonempty string")
     argv = [anx]
     if workspace:
-        if workspace.startswith("-"):
-            raise PublishError("--workspace must not start with '-'")
+        if (
+            workspace != workspace.strip()
+            or any(char in workspace for char in "\n\r\t\x00")
+            or workspace.startswith("-")
+        ):
+            raise PublishError("--workspace must be a single-line alias that does not start with '-'")
         argv.append(bound_flag("--workspace", workspace))
     argv.extend(tail)
     return argv
@@ -479,6 +489,8 @@ def sole_objective_carriers(events: list[dict[str, Any]]) -> set[str]:
         if not isinstance(candidate, str) or not candidate or objective_of(event) is None:
             continue
         kind = event.get("type")
+        if not isinstance(kind, str):
+            continue
         if kind in INTERMEDIATE_EVENT_TYPES:
             intermediate.add(candidate)
         elif kind in EVENT_OUTCOMES:
@@ -900,7 +912,7 @@ def load_rows(path: pathlib.Path, *, strict: bool) -> list[tuple[int, str, dict[
     except (OSError, UnicodeDecodeError) as exc:
         raise PublishError(f"cannot read {path}: {exc}") from exc
     rows: list[tuple[int, str, dict[str, Any]]] = []
-    for lineno, line in enumerate(text.splitlines(), 1):
+    for lineno, line in enumerate(_ASCII_LINE_SPLIT_RE.split(text), 1):
         raw = line.strip()
         if not raw:
             continue
@@ -1087,15 +1099,17 @@ def load_manifest(path: pathlib.Path) -> dict[str, Any]:
 
 
 def canonical_flag_number(value: str, flag: str) -> str:
+    if not isinstance(value, str) or "\x00" in value:
+        raise PublishError(f"{flag} must be a finite number")
+    text = value.strip()
+    if re.fullmatch(r"[+-]?[0-9]+", text):
+        return str(int(text, 10))
     try:
-        number = float(value)
+        number = float(text)
     except ValueError as exc:
         raise PublishError(f"{flag} must be a finite number") from exc
     if not math.isfinite(number):
         raise PublishError(f"{flag} must be a finite number")
-    text = value.strip()
-    if re.fullmatch(r"-?[0-9]+", text):
-        return str(int(text, 10))
     return format_number(number)
 
 
@@ -1114,11 +1128,13 @@ def build_manifest_commands(
 ) -> list[list[str]]:
     if (goal_metric is None) != (direction is None):
         raise PublishError("pass both --goal-metric and --direction to publish an ANX goal, or neither")
+    if goal_metric is None and (target is not None or baseline is not None or unit is not None):
+        raise PublishError("--target, --baseline, and --unit require --goal-metric and --direction")
     if goal_metric is not None and not valid_metric_name(goal_metric):
         raise PublishError("--goal-metric must be a single-line name without '='")
     if direction is not None and direction not in ("up", "down"):
         raise PublishError("--direction must be up or down")
-    if unit is not None and (not isinstance(unit, str) or not unit.strip() or any(c in unit for c in "\n\r")):
+    if unit is not None and (not isinstance(unit, str) or not unit.strip() or any(c in unit for c in "\n\r\x00")):
         raise PublishError("--unit must be a single-line string")
     manifest = load_manifest(path)
     chosen = validate_duration(every, "--every") if every else derive_every(manifest.get("cron"))
@@ -1165,13 +1181,17 @@ def emit(commands: list[list[str]], *, apply: bool) -> int:
         except OSError as exc:
             print(f"cannot execute {command[0]}: {exc}", file=sys.stderr)
             return 1
+        if completed.returncode < 0:
+            signum = -completed.returncode
+            print(f"anx command terminated by signal {signum}", file=sys.stderr)
+            return 128 + signum
         if completed.returncode != 0:
             return completed.returncode
     return 0
 
 
 def _require_text(value: str | None, flag: str) -> str:
-    if value is None or not str(value).strip() or any(char in str(value) for char in "\n\r"):
+    if value is None or not str(value).strip() or any(char in str(value) for char in "\n\r\x00"):
         raise PublishError(f"{flag} must be a single-line nonempty string")
     return str(value)
 

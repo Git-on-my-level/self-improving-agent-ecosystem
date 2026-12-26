@@ -385,10 +385,77 @@ class GraftIntakeTests(unittest.TestCase):
         dangling = install_base / "dangling"
         dangling.symlink_to(self.root / "does-not-exist")
         bad_prefix = subprocess.run(
-            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha, "--prefix", str(dangling)],
+            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha, "--prefix", str(dangling) + "/"],
             capture_output=True, text=True, encoding="utf-8", env=git_env,
         )
         self.assertEqual(bad_prefix.returncode, 1)
+
+        bad_refspec = subprocess.run(
+            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", "main:refs/heads/x",
+             "--prefix", str(install_base / "refspec")],
+            capture_output=True, text=True, encoding="utf-8", env=git_env,
+        )
+        self.assertEqual(bad_refspec.returncode, 2)
+
+        bad_ext = subprocess.run(
+            ["sh", str(INSTALL_GRAFT), "--repo", "ext::sh -c false", "--ref", sha,
+             "--prefix", str(install_base / "ext")],
+            capture_output=True, text=True, encoding="utf-8", env=git_env,
+        )
+        self.assertEqual(bad_ext.returncode, 2)
+
+    def test_unreferenced_invalid_fixture_nan_noncanonical_and_truncated_events(self) -> None:
+        # Unreferenced fixture-data artifact with invalid JSON must fail intake.
+        pack_unreferenced = write_pack(
+            self.root / "u",
+            artifacts={
+                "SKILL.md": b"# Practice\n",
+                "fixtures/unreferenced.json": b"{broken",
+            },
+            claims=[{
+                "kind": "invariant_documentation",
+                "statement": "Documents an invariant.",
+                "fixtures": [],
+            }],
+        )
+        res_unref = run_intake(pack_unreferenced, self.root / "u-out.json")
+        self.assertEqual(res_unref.returncode, 1)
+        self.assertIn("not valid JSON", res_unref.stderr)
+
+        # Non-standard JSON constant (NaN) in fixture must be rejected.
+        pack_nan = write_pack(
+            self.root / "n",
+            artifacts={
+                "SKILL.md": b"# Practice\n",
+                "fixtures/baseline.json": b'{"value": NaN}',
+            },
+        )
+        res_nan = run_intake(pack_nan, self.root / "n-out.json")
+        self.assertEqual(res_nan.returncode, 1)
+        self.assertIn("not valid JSON", res_nan.stderr)
+
+        # Non-canonical artifact path (double slash) must be rejected.
+        pack_noncanon = write_pack(self.root / "c")
+        manifest = json.loads((pack_noncanon / "graft.json").read_text(encoding="utf-8"))
+        manifest["artifacts"][1]["path"] = "fixtures//baseline.json"
+        (pack_noncanon / "graft.json").write_text(json.dumps(manifest), encoding="utf-8")
+        res_nc = run_intake(pack_noncanon, self.root / "c-out.json")
+        self.assertEqual(res_nc.returncode, 1)
+        self.assertIn("not canonical", res_nc.stderr)
+
+        # Appending --event to an existing events.jsonl lacking a trailing newline must not glue lines.
+        pack_ok = self.valid_pack()
+        events = self.root / "no-nl-events.jsonl"
+        events.write_text('{"existing":1}', encoding="utf-8")
+        res_ev = run_intake(
+            pack_ok, self.root / "ok-out.json",
+            "--event", str(events), "--ecosystem", "demo", "--loop", "main-loop",
+        )
+        self.assertEqual(res_ev.returncode, 0, res_ev.stderr)
+        lines = events.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[0]), {"existing": 1})
+        self.assertEqual(json.loads(lines[1])["type"], "pack_intake_recorded")
 
 
 if __name__ == "__main__":

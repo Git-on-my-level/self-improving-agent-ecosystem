@@ -12,6 +12,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VALIDATOR = ROOT / "scripts" / "validate.py"
 INITIALIZER = ROOT / "scripts" / "init-ecosystem.sh"
+INSTALL_AVO = ROOT / "scripts" / "install-avo-lite.sh"
 BRIDGE = ROOT / "scripts" / "avo-to-event.py"
 
 
@@ -348,6 +349,178 @@ class ValidateTests(unittest.TestCase):
             )
             self.assertEqual(bad_target.returncode, 1)
             self.assertIn("non-directory", bad_target.stderr)
+
+            # Trailing slash on a symlink target must still be refused.
+            real_dir = root / "real-dir"
+            real_dir.mkdir()
+            sym = root / "sym-dir"
+            sym.symlink_to(real_dir)
+            sym_res = subprocess.run(
+                [str(INITIALIZER), str(sym) + "/", "good-name"],
+                text=True, encoding="utf-8", capture_output=True,
+            )
+            self.assertEqual(sym_res.returncode, 1)
+            self.assertIn("symlink", sym_res.stderr)
+
+            # Non-empty directory with only a hidden file must be refused.
+            hidden_dir = root / "hidden-dir"
+            hidden_dir.mkdir()
+            (hidden_dir / ".keep").write_text("", encoding="utf-8")
+            nonempty_res = subprocess.run(
+                [str(INITIALIZER), str(hidden_dir), "good-name"],
+                text=True, encoding="utf-8", capture_output=True,
+            )
+            self.assertEqual(nonempty_res.returncode, 1)
+            self.assertIn("non-empty", nonempty_res.stderr)
+
+    def test_validator_checks_driver_role_overflow_ts_nul_event_store_and_u2028(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.initialized(pathlib.Path(tmp))
+            eco_path = target / "ecosystem.json"
+            eco = json.loads(eco_path.read_text(encoding="utf-8"))
+            eco["loops"][0]["driver"]["role"] = "ghost-role"
+            eco_path.write_text(json.dumps(eco), encoding="utf-8")
+            res = self.run_validator(str(target))
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("unknown role 'ghost-role'", res.stderr)
+
+            # Fix driver role; test U+2028 in event reason validates cleanly.
+            eco["loops"][0]["driver"]["role"] = "builder"
+            eco_path.write_text(json.dumps(eco), encoding="utf-8")
+            ev_path = target / "events.jsonl"
+            ev = json.loads(ev_path.read_text(encoding="utf-8"))
+            ev["result"]["reason"] = "line1\u2028line2"
+            ev_path.write_text(json.dumps(ev, ensure_ascii=False) + "\n", encoding="utf-8")
+            ok_res = self.run_validator(str(target))
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+
+            # Overflowing datetime offset rejected cleanly.
+            ev["occurred_at"] = "9999-12-31T23:59:59-05:00"
+            ev_path.write_text(json.dumps(ev) + "\n", encoding="utf-8")
+            ov_res = self.run_validator(str(target))
+            self.assertEqual(ov_res.returncode, 1)
+            self.assertNotIn("Traceback", ov_res.stderr)
+
+            # NUL byte in state.event_store rejected without traceback.
+            eco["state"]["event_store"] = "bad\x00.jsonl"
+            eco_path.write_text(json.dumps(eco), encoding="utf-8")
+            nul_res = self.run_validator(str(target))
+            self.assertEqual(nul_res.returncode, 1)
+            self.assertNotIn("Traceback", nul_res.stderr)
+
+    def test_avo_bridge_rejects_bad_fields_and_handles_u2028(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            target = self.initialized(base)
+            avo = base / "avo"
+            avo.mkdir()
+            for label, row in (
+                ("nan-obj", {"tick": 1, "action": "accept", "objective": float("nan"), "correct": True}),
+                ("bad-ts", {"tick": 1, "action": "accept", "ts": "9999-12-31T23:59:59-05:00"}),
+                ("dict-diff", {"tick": 1, "action": "accept", "diff_hash": {"a": 1}}),
+                ("bad-correct", {"tick": 1, "action": "accept", "correct": "yes"}),
+            ):
+                with self.subTest(label=label):
+                    ledger = avo / f"{label}.jsonl"
+                    ledger.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                    out = target / f"{label}.jsonl"
+                    proc = subprocess.run(
+                        [
+                            sys.executable, str(BRIDGE), "--ledger", str(ledger),
+                            "--ecosystem", str(target / "ecosystem.json"), "--loop", "improve",
+                            "--evaluator-revision", "eval-v1", "--output", str(out),
+                        ],
+                        text=True, encoding="utf-8", capture_output=True,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertFalse(out.exists())
+
+            u2028_ledger = avo / "u2028.jsonl"
+            u2028_ledger.write_text(json.dumps({
+                "tick": 1, "action": "accept", "correct": True, "objective": 2,
+                "note": "a\u2028b", "diff_hash": "abc123", "metrics": {},
+            }, ensure_ascii=False) + "\n", encoding="utf-8")
+            u2028_out = target / "u2028.jsonl"
+            ok = subprocess.run(
+                [
+                    sys.executable, str(BRIDGE), "--ledger", str(u2028_ledger),
+                    "--ecosystem", str(target / "ecosystem.json"), "--loop", "improve",
+                    "--evaluator-revision", "eval-v1", "--output", str(u2028_out),
+                ],
+                text=True, encoding="utf-8", capture_output=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(json.loads(u2028_out.read_text(encoding="utf-8"))["result"]["reason"], "a\u2028b")
+
+    def test_generated_stubs_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = self.initialized(pathlib.Path(tmp))
+            for rel in (
+                "sensors/collect.sh",
+                "adapters/agent.sh",
+                "promotion/reconcile.sh",
+                "promotion/rollback.sh",
+                "health/export.sh",
+            ):
+                with self.subTest(stub=rel):
+                    proc = subprocess.run(
+                        [str(target / rel)],
+                        text=True, encoding="utf-8", capture_output=True,
+                    )
+                    self.assertEqual(proc.returncode, 2)
+                    if rel == "health/export.sh":
+                        payload = json.loads(proc.stdout)
+                        self.assertEqual(payload["status"], "unconfigured")
+
+    def test_install_avo_lite_sh_local_repo_and_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "avo-src"
+            src.mkdir()
+            (src / "README.md").write_text("# AVO-lite\n", encoding="utf-8")
+            home = root / "home"
+            home.mkdir()
+            git_env = dict(os.environ, HOME=str(home), GIT_CONFIG_NOSYSTEM="1")
+            subprocess.run(["git", "init", "-b", "main", str(src)], check=True, capture_output=True, env=git_env)
+            subprocess.run(["git", "-C", str(src), "config", "user.email", "t@example.com"], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(src), "config", "user.name", "T"], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(src), "add", "."], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(src), "commit", "-m", "init"], check=True, capture_output=True, env=git_env)
+            sha = subprocess.check_output(["git", "-C", str(src), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+            base = root / "installs"
+            base.mkdir()
+            dest = base / "avo-pinned"
+            ok = subprocess.run(
+                ["sh", str(INSTALL_AVO), "--repo", src.as_uri(), "--ref", sha.upper(), "--prefix", str(dest)],
+                text=True, encoding="utf-8", capture_output=True, env=git_env,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual([p.name for p in base.iterdir()], ["avo-pinned"])
+            self.assertIn(sha, ok.stdout)
+
+            # Reject dangling symlink with trailing slash, refspec ':', and ext:: repo.
+            dangling = base / "dangling"
+            dangling.symlink_to(root / "missing")
+            bad_sym = subprocess.run(
+                ["sh", str(INSTALL_AVO), "--repo", src.as_uri(), "--prefix", str(dangling) + "/"],
+                text=True, encoding="utf-8", capture_output=True, env=git_env,
+            )
+            self.assertEqual(bad_sym.returncode, 1)
+
+            bad_ref = subprocess.run(
+                ["sh", str(INSTALL_AVO), "--repo", src.as_uri(), "--ref", "main:refs/heads/x",
+                 "--prefix", str(base / "badref")],
+                text=True, encoding="utf-8", capture_output=True, env=git_env,
+            )
+            self.assertEqual(bad_ref.returncode, 2)
+
+            bad_repo = subprocess.run(
+                ["sh", str(INSTALL_AVO), "--repo", "ext::sh -c false", "--prefix", str(base / "badrepo")],
+                text=True, encoding="utf-8", capture_output=True, env=git_env,
+            )
+            self.assertEqual(bad_repo.returncode, 2)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,16 @@ fi
 target=$1
 name=$2
 profile=${3:-project}
+if [ -z "$target" ]; then
+  echo "target directory must be nonempty" >&2
+  exit 2
+fi
+while [ "${target%/}" != "$target" ] && [ "$target" != "/" ]; do
+  target=${target%/}
+done
+case "$target" in
+  -*) target="./$target" ;;
+esac
 case "$profile" in local|project|live) ;; *) echo "profile must be local, project, or live" >&2; exit 2;; esac
 if [ "$(printf '%s\n' "$name" | wc -l | tr -d ' ')" -ne 1 ] || ! printf '%s\n' "$name" | LC_ALL=C grep -Eq '^[a-z][a-z0-9-]{1,62}$'; then
   echo "ecosystem name must be lowercase kebab-case" >&2
@@ -16,7 +26,7 @@ if [ "$(printf '%s\n' "$name" | wc -l | tr -d ' ')" -ne 1 ] || ! printf '%s\n' "
 fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-repo_root=$(dirname "$script_dir")
+repo_root=$(dirname -- "$script_dir")
 
 if [ -L "$target" ]; then
   echo "refusing to write into symlink target: $target" >&2
@@ -26,12 +36,12 @@ if [ -e "$target" ] && [ ! -d "$target" ]; then
   echo "refusing to write into non-directory target: $target" >&2
   exit 1
 fi
-if [ -d "$target" ] && [ "$(find "$target" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')" -ne 0 ]; then
+if [ -d "$target" ] && [ -n "$(LC_ALL=C ls -A -- "$target")" ]; then
   echo "refusing to write into non-empty target: $target" >&2
   exit 1
 fi
 
-mkdir -p "$target" "$target/evaluators" "$target/fixtures" \
+mkdir -p -- "$target" "$target/evaluators" "$target/fixtures" \
   "$target/sensors" "$target/adapters" "$target/promotion" "$target/health"
 
 for file in ecosystem.json policy.json events.jsonl README.md MISSION.md; do
@@ -69,14 +79,14 @@ except BaseException:
         pass
     raise
 PY
-cp "$repo_root/examples/controlled-outcome/score.py" "$target/evaluators/score.py"
-cp "$repo_root/examples/controlled-outcome/verify.py" "$target/evaluators/verify.py"
-cp -R "$repo_root/examples/controlled-outcome/fixtures/." "$target/fixtures/"
-cp "$repo_root/templates/stubs/sensors/collect.sh" "$target/sensors/collect.sh"
-cp "$repo_root/templates/stubs/adapters/agent.sh" "$target/adapters/agent.sh"
-cp "$repo_root/templates/stubs/promotion/reconcile.sh" "$target/promotion/reconcile.sh"
-cp "$repo_root/templates/stubs/promotion/rollback.sh" "$target/promotion/rollback.sh"
-cp "$repo_root/templates/stubs/health/export.sh" "$target/health/export.sh"
+cp -- "$repo_root/examples/controlled-outcome/score.py" "$target/evaluators/score.py"
+cp -- "$repo_root/examples/controlled-outcome/verify.py" "$target/evaluators/verify.py"
+cp -R -- "$repo_root/examples/controlled-outcome/fixtures/." "$target/fixtures/"
+cp -- "$repo_root/templates/stubs/sensors/collect.sh" "$target/sensors/collect.sh"
+cp -- "$repo_root/templates/stubs/adapters/agent.sh" "$target/adapters/agent.sh"
+cp -- "$repo_root/templates/stubs/promotion/reconcile.sh" "$target/promotion/reconcile.sh"
+cp -- "$repo_root/templates/stubs/promotion/rollback.sh" "$target/promotion/rollback.sh"
+cp -- "$repo_root/templates/stubs/health/export.sh" "$target/health/export.sh"
 chmod +x "$target"/evaluators/*.py "$target"/sensors/*.sh \
   "$target"/adapters/*.sh "$target"/promotion/*.sh "$target"/health/*.sh
 

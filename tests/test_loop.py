@@ -9,9 +9,11 @@ import importlib.util
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 LOOP_PATH = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "loop"
@@ -170,11 +172,33 @@ class HelperUnitTests(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertIsNotNone(got)
 
-    def test_has_effects(self):
-        self.assertTrue(loop.has_effects(receipt(outcome="acted", effects=[{"ref": "x"}])))
-        self.assertTrue(loop.has_effects(receipt(outcome="measured", effects=[{"ref": "x"}])))
-        self.assertFalse(loop.has_effects(receipt(outcome="acted", effects=[])))
-        self.assertFalse(loop.has_effects(receipt(outcome="no_op", effects=[{"ref": "x"}])))
+    def test_parse_time_overflow_and_unicode_line_separators(self):
+        for bad in ("9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(loop.parse_time(bad))
+                got, problem = loop.validate_receipt(json.dumps(receipt(run=bad)))
+                self.assertIsNone(got)
+                self.assertIn("run", problem)
+        line = loop.RECEIPT_PREFIX + json.dumps(
+            receipt(outcome="no_op", reason="before\u2028middle\u2029after"),
+            ensure_ascii=False,
+        )
+        got, problem = loop.extract_receipt(f"noise\n{line}\n")
+        self.assertIsNone(problem)
+        self.assertEqual(got["reason"], "before\u2028middle\u2029after")
+
+    def test_validate_receipt_rejects_whitespace_fields_and_top_level_nan(self):
+        for label, payload in (
+            ("blank-ref", receipt(effects=[{"ref": "   "}])),
+            ("blank-metric-key", receipt(metrics={"   ": 1})),
+            ("blank-inv-ref", receipt(invalidates_effects=[{"run": "2026-10-13T00:00:00Z", "ref": "  "}])),
+            ("blank-inv-run", receipt(invalidates_effects=[{"run": "  ", "ref": "u"}])),
+            ("extra-nan", receipt(open_items=float("nan"))),
+        ):
+            with self.subTest(label=label):
+                got, problem = loop.validate_receipt(json.dumps(payload))
+                self.assertIsNone(got)
+                self.assertIsNotNone(problem)
 
     def test_validate_receipt_rejects_falsy_nonstring_loop_and_nonfinite_effect_metric(self):
         for bad_loop in ([], {}, False, 0, "", "   "):
@@ -285,6 +309,19 @@ class ManifestTests(unittest.TestCase):
         path = write_manifest(self.dir, ledger=str(link / "receipts.jsonl"))
         _, errors = loop.load_manifest(path)
         self.assertTrue(any("scratch" in e for e in errors))
+
+    def test_nul_ledger_empty_command_and_blank_requires_rejected(self):
+        path = write_manifest(
+            self.dir,
+            ledger="/tmp/bad\x00.jsonl",
+            command=[""],
+            requires=["   "],
+        )
+        _, errors = loop.load_manifest(path)
+        joined = " ".join(errors)
+        self.assertIn("NUL", joined)
+        self.assertIn("command:", joined)
+        self.assertIn("requires:", joined)
 
 
 class TickOutcomeTests(unittest.TestCase):
@@ -609,6 +646,80 @@ class TickOutcomeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(self.ledger_lines()), 1)
 
+    def test_append_recovers_truncated_line_without_trailing_newline(self):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        # Simulate a truncated prior line with no trailing newline.
+        self.ledger.write_bytes(b'LOOP_RECEIPT {"loop":"test-loop","truncated')
+        cmd = echo_receipt_cmd(self.dir, [receipt_echo_line(outcome="no_op")], "t_trunc.sh")
+        proc = run_loop("tick", str(self.manifest), "--", *cmd)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        rows, corrupt = loop.read_ledger(self.ledger)
+        self.assertEqual(corrupt, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["outcome"], "no_op")
+
+    def test_rewrite_last_receipt_handles_prior_corrupt_utf8_and_trailing_garbage(self):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_bytes(b"\xff\xfe\n")
+        helper = self.dir / "selfappend_and_corrupt.py"
+        helper.write_text(
+            "import datetime as dt, json, pathlib\n"
+            f"ledger = pathlib.Path({str(self.ledger)!r})\n"
+            "r = {'loop': 'test-loop', 'run': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),"
+            " 'outcome': 'no_op', 'effects': [], 'preflight': {}}\n"
+            "with ledger.open('ab') as f:\n"
+            "    f.write(('LOOP_RECEIPT ' + json.dumps(r) + '\\n').encode('utf-8'))\n"
+            "    f.write(b'LOOP_RECEIPT {\"truncated')\n",
+            encoding="utf-8",
+        )
+        proc = run_loop("tick", str(self.manifest), "--", sys.executable, str(helper))
+        self.assertEqual(proc.returncode, loop.EXIT_INFRA)
+        rows, corrupt, health_rows = loop.scan_ledger(self.ledger)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["outcome"], "infra_error")
+        self.assertIn("corrupt ledger row", rows[0].get("error", ""))
+        self.assertEqual(corrupt, 2)
+        self.assertIsNone(health_rows[-1])
+
+    def test_tick_child_killed_by_signal_is_infra_error(self):
+        helper = self.dir / "kill_self.py"
+        helper.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n", encoding="utf-8")
+        proc = run_loop("tick", str(self.manifest), "--", sys.executable, str(helper))
+        self.assertEqual(proc.returncode, loop.EXIT_INFRA)
+        rows = self.ledger_lines()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["outcome"], "infra_error")
+
+    def test_tick_sigterm_terminates_child_and_records_infra_error(self):
+        pid_file = self.dir / "child.pid"
+        helper = self.dir / "sleepy.py"
+        helper.write_text(
+            "import os, pathlib, time\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(LOOP_PATH), "tick", str(self.manifest), "--", sys.executable, str(helper)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+        )
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(pid_file.exists(), "child did not start in time")
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(proc.pid, signal.SIGTERM)
+        _out, err = proc.communicate(timeout=5.0)
+        self.assertEqual(proc.returncode, loop.EXIT_INFRA, err)
+        # Child must be terminated and reaped, not orphaned.
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+        rows = self.ledger_lines()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["outcome"], "infra_error")
+        self.assertIn("SIGTERM", rows[0].get("error", ""))
+        self.assertTrue(self.ledger.with_name("receipts.stall.json").exists())
+
 
 class StallTests(unittest.TestCase):
     def setUp(self):
@@ -618,12 +729,6 @@ class StallTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
-
-    def write_ledger(self, rows):
-        self.ledger.parent.mkdir(parents=True, exist_ok=True)
-        with self.ledger.open("w") as f:
-            for r in rows:
-                f.write(loop.RECEIPT_PREFIX + json.dumps(r) + "\n")
 
     def test_compute_state_no_op_only_is_stalled(self):
         now = dt.datetime.now(dt.timezone.utc)
@@ -653,6 +758,30 @@ class StallTests(unittest.TestCase):
         self.assertTrue(state["stalled"])
         self.assertEqual(state["last_effect_at"], old)
         self.assertEqual(state["effects_7d"], 0)
+
+    def test_compute_state_ignores_future_receipt_beyond_skew_and_clamps_mild_skew(self):
+        now = dt.datetime(2026, 10, 14, 12, 0, tzinfo=dt.timezone.utc)
+        far_future = (now + dt.timedelta(hours=2)).isoformat(timespec="seconds")
+        current = now.isoformat(timespec="seconds")
+        rows = [
+            receipt(outcome="acted", run=far_future, effects=[{"ref": "u"}]),
+            receipt(outcome="no_op", run=current),
+        ]
+        state = loop.compute_state(rows, budget_seconds=3600, now=now)
+        self.assertTrue(state["stalled"])
+        self.assertIsNone(state["last_effect_at"])
+        self.assertEqual(state["effects_7d"], 0)
+        self.assertEqual(state["last_run"], current)
+        self.assertEqual(state["last_outcome"], "no_op")
+
+        mild_skew = (now + dt.timedelta(seconds=60)).isoformat(timespec="seconds")
+        skew_state = loop.compute_state(
+            [receipt(outcome="acted", run=mild_skew, effects=[{"ref": "u"}])],
+            budget_seconds=3600,
+            now=now,
+        )
+        self.assertFalse(skew_state["stalled"])
+        self.assertEqual(skew_state["effects_7d"], 1)
 
     def test_fail_streak_counts_trailing_infra_errors(self):
         ok = receipt(outcome="no_op", run="2026-10-10T00:00:00+00:00")

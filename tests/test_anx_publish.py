@@ -10,6 +10,7 @@ import io
 import json
 import os
 import pathlib
+import signal
 import stat
 import subprocess
 import sys
@@ -1576,6 +1577,66 @@ class CliTests(unittest.TestCase):
             self.assertEqual(res.returncode, 1)
             self.assertIn("cannot execute", res.stderr)
             self.assertNotIn("Traceback", res.stderr)
+
+    def test_overflow_timestamps_u2028_nul_bytes_orphan_goal_flags_and_signal_exit(self):
+        for bad_ts in ("9999-12-31T23:59:59-05:00", "0001-01-01T00:00:00+05:00"):
+            self.assertIsNone(anx.parse_time(bad_ts))
+            with self.assertRaises(anx.PublishError):
+                anx.parse_since(bad_ts)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            u2028 = root / "u2028.jsonl"
+            row = minimal_event(
+                "event-u2028", "no_action",
+                result={"status": "no_action", "reason": "line1\u2028line2\u2029line3"},
+            )
+            u2028.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            cmds = anx.build_receipt_commands(
+                [u2028], card="card:x", goal_metric=None, since=None, loop=None, anx="anx", workspace=None,
+            )
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(flag(cmds[0], "--summary"), "line1 line2 line3")
+
+            # NUL bytes and leading-space-dash workspace rejected cleanly.
+            with self.assertRaises(anx.PublishError):
+                anx.with_anx("anx", " -evil", ["work"])
+            with self.assertRaises(anx.PublishError):
+                anx.bound_flag("--summary", "bad\x00value")
+            self.assertFalse(anx.valid_metric_name("bad\x00key"))
+            self.assertIsNone(anx.safe_ref("https://example.com/\x00x"))
+
+            # Orphan --target/--baseline/--unit without --goal-metric/--direction rejected.
+            for extra in (["--target", "10"], ["--baseline", "20"], ["--unit", "ms"]):
+                with self.subTest(extra=extra):
+                    res = self.run_cli(
+                        "manifest", "--card", "card:x", "--manifest", str(FIXTURES / "manifest.json"), *extra,
+                    )
+                    self.assertEqual(res.returncode, 2)
+                    self.assertIn("--goal-metric", res.stderr)
+
+            # Huge integer --target is accepted without float overflow.
+            huge_str = str(10 ** 1000)
+            huge_cmds = anx.build_manifest_commands(
+                FIXTURES / "manifest.json",
+                card="card:x", every=None, goal_metric="reads", direction="down",
+                target=huge_str, baseline="0", unit="reads", anx="anx", workspace=None,
+            )
+            self.assertEqual(flag(huge_cmds[1], "--target"), huge_str)
+
+            # Child killed by signal exits 128 + signum with clear stderr.
+            killer = root / "anx-kill"
+            killer.write_text(
+                f"#!{sys.executable}\nimport os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
+                encoding="utf-8",
+            )
+            killer.chmod(0o755)
+            sig_res = self.run_cli(
+                "receipts", "--card", "card:x", "--input", str(u2028),
+                "--anx", str(killer), "--apply",
+            )
+            self.assertEqual(sig_res.returncode, 128 + signal.SIGKILL)
+            self.assertIn("terminated by signal", sig_res.stderr)
 
 
 if __name__ == "__main__":

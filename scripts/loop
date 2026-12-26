@@ -52,9 +52,12 @@ import math
 import os
 import pathlib
 import re
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 RECEIPT_PREFIX = "LOOP_RECEIPT "
 STALL_PREFIX = "LOOP_STALLED "
@@ -155,6 +158,13 @@ LOOP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,62}$")
 
 
 _ISO_TZ_FIX_RE = re.compile(r"([+-]\d{2})(\d{2})$")
+_ASCII_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
+
+
+class _TickInterrupted(Exception):
+    def __init__(self, sig_name):
+        super().__init__(sig_name)
+        self.sig_name = sig_name
 
 
 def _configure_utf8_stdio():
@@ -163,9 +173,7 @@ def _configure_utf8_stdio():
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-def _atomic_write_text(path, content):
-    import stat
-
+def _atomic_write_bytes(path, content):
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists():
@@ -177,7 +185,7 @@ def _atomic_write_text(path, content):
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
     tmp_path = pathlib.Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
@@ -189,6 +197,17 @@ def _atomic_write_text(path, content):
         except OSError:
             pass
         raise
+
+
+def _atomic_write_text(path, content):
+    _atomic_write_bytes(path, content.encode("utf-8"))
+
+
+def _display_path(path_value):
+    try:
+        return str(pathlib.Path(os.path.expanduser(str(path_value))).resolve())
+    except (OSError, ValueError):
+        return str(path_value)
 
 
 def parse_time(value):
@@ -205,11 +224,11 @@ def parse_time(value):
         normalized = normalized[:-1] + "+00:00"
     try:
         parsed = dt.datetime.fromisoformat(normalized)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed.astimezone(dt.timezone.utc)
 
 
 def iso_now():
@@ -221,12 +240,17 @@ def iso_now():
 
 def load_manifest(path):
     """Read and structurally validate a lite manifest. Returns (data, errors)."""
-    errors = []
     try:
         raw = pathlib.Path(os.path.expanduser(str(path))).read_text(encoding="utf-8")
         data = json.loads(raw)
     except (OSError, ValueError) as exc:
         return None, [f"cannot read manifest: {exc}"]
+    return validate_manifest_data(data)
+
+
+def validate_manifest_data(data):
+    """Structurally validate an already-parsed lite manifest object."""
+    errors = []
     if not isinstance(data, dict):
         return None, ["manifest is not a JSON object"]
 
@@ -254,12 +278,15 @@ def load_manifest(path):
         errors.append(f"authority: must be one of {', '.join(AUTHORITIES)}")
     ledger = req("ledger", str, "nonempty")
     if isinstance(ledger, str):
-        expanded = os.path.expanduser(ledger)
-        real_expanded = os.path.realpath(expanded)
-        if any("/Volumes/" in candidate and "scratch" in candidate.lower() for candidate in (expanded, real_expanded)):
-            errors.append("ledger: durable paths only, never an ephemeral scratch volume")
-        if not expanded.endswith(".jsonl"):
-            errors.append("ledger: must point to a .jsonl file")
+        if "\x00" in ledger:
+            errors.append("ledger: must not contain NUL bytes")
+        else:
+            expanded = os.path.expanduser(ledger)
+            real_expanded = os.path.realpath(expanded)
+            if any("/Volumes/" in candidate and "scratch" in candidate.lower() for candidate in (expanded, real_expanded)):
+                errors.append("ledger: durable paths only, never an ephemeral scratch volume")
+            if not expanded.endswith(".jsonl"):
+                errors.append("ledger: must point to a .jsonl file")
     health_errors_at = len(errors)
     if "health" in data:
         health = data.get("health")
@@ -292,7 +319,9 @@ def load_manifest(path):
             errors.append("progress_budget_seconds: must be a positive integer or null when health is set")
     req("stop_rule", str, "nonempty")
     requires = data.get("requires", [])
-    if not isinstance(requires, list) or not all(isinstance(b, str) and b for b in requires):
+    if not isinstance(requires, list) or not all(
+        isinstance(b, str) and b.strip() and "\x00" not in b for b in requires
+    ):
         errors.append("requires: must be a list of binary names")
     for field in ("effect_probe", "finisher"):
         value = data.get(field, "")
@@ -300,7 +329,10 @@ def load_manifest(path):
             errors.append(f"{field}: must be a string (empty when not yet defined)")
     command = data.get("command")
     if command is not None and (
-        not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command)
+        not isinstance(command, list)
+        or not command
+        or not all(isinstance(a, str) and "\x00" not in a for a in command)
+        or not command[0]
     ):
         errors.append("command: must be a nonempty list of strings (used by `loop tick <manifest>`)")
     if "retired" in data and not isinstance(data.get("retired"), bool):
@@ -327,6 +359,16 @@ def is_retired(manifest):
 # ---------------------------------------------------------------- receipts
 
 
+def _all_json_numbers_finite(value):
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_all_json_numbers_finite(item) for item in value)
+    if isinstance(value, dict):
+        return all(_all_json_numbers_finite(item) for item in value.values())
+    return True
+
+
 def extract_receipt(stdout_text):
     """Return the last LOOP_RECEIPT line's receipt if it is valid, else the reason.
 
@@ -335,7 +377,7 @@ def extract_receipt(stdout_text):
     even if an earlier line parsed.
     """
     last_payload = None
-    for line in stdout_text.splitlines():
+    for line in _ASCII_LINE_SPLIT_RE.split(stdout_text):
         stripped = line.strip()
         if stripped.startswith(RECEIPT_PREFIX):
             last_payload = stripped[len(RECEIPT_PREFIX):].strip()
@@ -362,7 +404,7 @@ def validate_receipt(payload):
     if not isinstance(effects, list):
         return None, "effects must be a list"
     for effect in effects:
-        if not isinstance(effect, dict) or not isinstance(effect.get("ref"), str) or not effect["ref"]:
+        if not isinstance(effect, dict) or not isinstance(effect.get("ref"), str) or not effect["ref"].strip():
             return None, "each effect needs a nonempty ref string"
         for side in ("metric_before", "metric_after"):
             if side in effect and effect[side] is not None and not _is_finite_number(effect[side]):
@@ -375,7 +417,7 @@ def validate_receipt(payload):
         if not isinstance(metrics, dict):
             return None, "metrics must be an object"
         for key, value in metrics.items():
-            if not isinstance(key, str) or not key:
+            if not isinstance(key, str) or not key.strip():
                 return None, "metrics keys must be nonempty strings"
             if not _is_finite_number(value):
                 return None, f"metrics.{key} must be a finite number"
@@ -388,7 +430,7 @@ def validate_receipt(payload):
                 return None, "invalidates_effects entries must be objects"
             run = item.get("run")
             ref = item.get("ref")
-            if not isinstance(run, str) or not run or not isinstance(ref, str) or not ref:
+            if not isinstance(run, str) or not run.strip() or not isinstance(ref, str) or not ref.strip():
                 return None, "invalidates_effects entries need string run and string ref"
     if "goal_value" in receipt and not _is_finite_number(receipt.get("goal_value")):
         return None, "goal_value must be a finite number"
@@ -400,11 +442,9 @@ def validate_receipt(payload):
             return None, f"{field} must be a string"
         if len(value) > NOTE_LIMIT:
             return None, f"{field} must be at most {NOTE_LIMIT} characters"
+    if not _all_json_numbers_finite(receipt):
+        return None, "receipt contains a non-finite number"
     return receipt, None
-
-
-def has_effects(receipt):
-    return receipt.get("outcome") in EFFECT_OUTCOMES and bool(receipt.get("effects"))
 
 
 def goal_fields(rows, now=None):
@@ -497,24 +537,46 @@ def read_ledger(ledger_path):
 
 
 def append_receipt(ledger_path, receipt):
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    line = RECEIPT_PREFIX + json.dumps(receipt, separators=(",", ":"), sort_keys=False)
-    with ledger_path.open("a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
+    target = ledger_path.resolve() if ledger_path.is_symlink() else ledger_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    line = RECEIPT_PREFIX + json.dumps(receipt, separators=(",", ":"), sort_keys=False, allow_nan=False)
+    payload = (line + "\n").encode("utf-8")
+    with target.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() > 0:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                payload = b"\n" + payload
+            handle.seek(0, os.SEEK_END)
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def rewrite_last_receipt(ledger_path, receipt):
-    """Replace the final receipt row in place (same row count, new content)."""
+    """Replace the final valid receipt row in place (same row count, new content)."""
     try:
-        lines = ledger_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
+        raw_bytes = ledger_path.read_bytes()
+    except OSError:
         append_receipt(ledger_path, receipt)
         return
-    replacement = RECEIPT_PREFIX + json.dumps(receipt, separators=(",", ":"), sort_keys=False)
+    lines = raw_bytes.splitlines()
+    replacement = (
+        RECEIPT_PREFIX + json.dumps(receipt, separators=(",", ":"), sort_keys=False, allow_nan=False)
+    ).encode("utf-8")
     for index in range(len(lines) - 1, -1, -1):
-        if lines[index].strip():
+        stripped = lines[index].strip()
+        if not stripped:
+            continue
+        try:
+            decoded = stripped.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        payload = decoded[len(RECEIPT_PREFIX):] if decoded.startswith(RECEIPT_PREFIX) else decoded
+        parsed, _ = validate_receipt(payload)
+        if parsed is not None:
             lines[index] = replacement
-            _atomic_write_text(ledger_path, "\n".join(lines) + "\n")
+            _atomic_write_bytes(ledger_path, b"\n".join(lines) + b"\n")
             return
     append_receipt(ledger_path, receipt)
 
@@ -547,10 +609,7 @@ def _is_finite_number(value):
         return False
     if isinstance(value, int):
         return True
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
+    return math.isfinite(value)
 
 
 def _health_compare(op, value, threshold):
@@ -646,6 +705,7 @@ def compute_state(rows, budget_seconds, now=None, health=None, health_rows=None)
     """
     now = now or dt.datetime.now(dt.timezone.utc)
     last_run = last_outcome = last_effect_at = None
+    last_run_at = last_effect_dt = None
     effects_7d = fail_streak = 0
     invalidated = set()
     for row in rows:
@@ -668,11 +728,16 @@ def compute_state(rows, budget_seconds, now=None, health=None, health_rows=None)
         at = parse_time(receipt.get("run"))
         if at is None:
             continue
-        if last_run is None or at >= parse_time(last_run):
-            last_run, last_outcome = receipt["run"], receipt.get("outcome")
+        if (now - at).total_seconds() < -FUTURE_SKEW_SECONDS:
+            continue
+        if last_run_at is None or at >= last_run_at:
+            last_run, last_run_at, last_outcome = receipt["run"], at, receipt.get("outcome")
         if receipt.get("outcome") not in EFFECT_OUTCOMES:
             continue
-        for effect in receipt.get("effects", []):
+        effects = receipt.get("effects", [])
+        if not isinstance(effects, list):
+            continue
+        for effect in effects:
             if not isinstance(effect, dict):
                 continue
             effect_key = (receipt.get("loop"), receipt.get("run"), effect.get("ref"))
@@ -710,16 +775,18 @@ def compute_state(rows, budget_seconds, now=None, health=None, health_rows=None)
         if effect.get("verdict") == "improved" and latest_effect.get("verdict") == "improved":
             counted.append((effect, end))
     for _, at in counted:
-        if last_effect_at is None or at > parse_time(last_effect_at):
+        if last_effect_dt is None or at > last_effect_dt:
+            last_effect_dt = at
             last_effect_at = at.isoformat(timespec="seconds")
-        if dt.timedelta(0) <= now - at <= dt.timedelta(days=7):
+        age_seconds = max(0.0, (now - at).total_seconds())
+        if age_seconds <= 7 * 86400:
             effects_7d += 1
     for receipt in reversed(rows):
         if receipt.get("outcome") == "infra_error":
             fail_streak += 1
         else:
             break
-    effect_age = (now - parse_time(last_effect_at)).total_seconds() if last_effect_at else None
+    effect_age = max(0.0, (now - last_effect_dt).total_seconds()) if last_effect_dt else None
     result = {
         "last_run": last_run, "last_outcome": last_outcome,
         "last_effect_at": last_effect_at, "effects_7d": effects_7d,
@@ -836,14 +903,47 @@ def cmd_tick(argv):
         record_stall(manifest, ledger)
         return EXIT_MISSING_BIN
 
-    prior_count = len(read_ledger(ledger)[0])
+    prior_rows, prior_corrupt = read_ledger(ledger)
+    prior_count = len(prior_rows)
+    interrupted_by = None
     with tempfile.TemporaryDirectory(prefix="looptick-") as tmpdir:
         out_path = pathlib.Path(tmpdir) / "stdout"
         err_path = pathlib.Path(tmpdir) / "stderr"
+        prev_sigterm = None
+        installed_sigterm = False
+        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+            def _handle_sigterm(_signum, _frame):
+                raise _TickInterrupted("SIGTERM")
+
+            try:
+                prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+                installed_sigterm = True
+            except ValueError:
+                pass
         try:
             with out_path.open("wb") as out_file, err_path.open("wb") as err_file:
                 proc = subprocess.Popen(command, stdout=out_file, stderr=err_file)
-                returncode = proc.wait()
+                try:
+                    returncode = proc.wait()
+                except _TickInterrupted as exc:
+                    interrupted_by = exc.sig_name
+                except KeyboardInterrupt:
+                    interrupted_by = "SIGINT"
+                if interrupted_by is not None:
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except (subprocess.TimeoutExpired, _TickInterrupted, KeyboardInterrupt):
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                            proc.wait()
+                    returncode = proc.returncode if proc.returncode is not None else -1
         except OSError as exc:
             print(f"failed to start command: {exc}", file=sys.stderr)
             receipt = synth_receipt(manifest, "infra_error", f"failed to start: {exc}", [])
@@ -851,6 +951,9 @@ def cmd_tick(argv):
             print(RECEIPT_PREFIX + json.dumps(receipt, separators=(",", ":")))
             record_stall(manifest, ledger)
             return EXIT_INFRA
+        finally:
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, prev_sigterm)
         out_bytes = out_path.read_bytes()
         err_bytes = err_path.read_bytes()
         stdout = out_bytes.decode("utf-8", errors="replace")
@@ -878,7 +981,10 @@ def cmd_tick(argv):
             sys.stdout.flush()
 
     receipt, problem = extract_receipt(stdout)
-    rows, _ = read_ledger(ledger)
+    rows, corrupt = read_ledger(ledger)
+    corrupt_added = corrupt > prior_corrupt
+    failed_run = returncode != 0 or interrupted_by is not None
+    failure_label = f"interrupted by {interrupted_by}" if interrupted_by else f"tick exited {returncode}"
     if receipt is not None:
         raw_receipt = dict(receipt)
         receipt.setdefault("loop", manifest["loop"])
@@ -886,16 +992,17 @@ def cmd_tick(argv):
         # Only skip a printed receipt when this tick already self-appended
         # the same payload. Matching loop+run on a prior row drops retries.
         already_appended = len(rows) > prior_count and tail in (receipt, raw_receipt)
-        if returncode != 0:
+        if failed_run or corrupt_added:
             # Durability rule: a failed tick is never durably healthy. Rewrite
             # the outcome in place; the loop's receipt (with its evidence)
             # stays in the same row via `error`, or rides on the rewritten one.
             original = json.dumps(receipt, separators=(",", ":"))
             receipt["outcome"] = "infra_error"
-            receipt.setdefault("error", f"tick exited {returncode}; loop receipt: {original}")
+            detail = failure_label if failed_run else "tick appended corrupt ledger row"
+            receipt.setdefault("error", f"{detail}; loop receipt: {original}")
         if not already_appended:
             append_receipt(ledger, receipt)
-        elif returncode != 0:
+        elif failed_run or corrupt_added:
             # The loop self-appended a healthy receipt and then crashed:
             # rewrite that fresh row in place rather than stacking a second.
             rewrite_last_receipt(ledger, receipt)
@@ -903,19 +1010,24 @@ def cmd_tick(argv):
         # Transitional fallback: silent loops that self-append (their stdout is
         # the chat payload). Accept a row they wrote this tick; a prior or
         # future-dated stamp does not count as a fresh row. On a nonzero exit
-        # the durability branch above never ran, so handle it here: rewrite
-        # that fresh row in place instead of stacking a synthetic second row.
-        if returncode != 0:
+        # or newly appended corrupt row, rewrite that fresh row in place
+        # instead of stacking a synthetic second row.
+        if failed_run or corrupt_added:
             original = json.dumps(rows[-1], separators=(",", ":"))
             receipt = dict(rows[-1])
             receipt["outcome"] = "infra_error"
-            receipt.setdefault("error", f"tick exited {returncode}; loop receipt: {original}")
+            detail = failure_label if failed_run else "tick appended corrupt ledger row"
+            receipt.setdefault("error", f"{detail}; loop receipt: {original}")
             rewrite_last_receipt(ledger, receipt)
         else:
             receipt = rows[-1]
     else:
         reason = problem if problem != "no LOOP_RECEIPT line on stdout" else "no receipt and no fresh ledger row"
-        if returncode != 0:
+        if corrupt_added and problem == "no LOOP_RECEIPT line on stdout":
+            reason = "tick appended corrupt ledger row"
+        if interrupted_by:
+            reason = f"interrupted by {interrupted_by}: {reason}"
+        elif returncode != 0:
             reason = f"exit {returncode}: {reason}"
         print(f"infra_error: {reason}", file=sys.stderr)
         receipt = synth_receipt(manifest, "infra_error", reason, [])
@@ -925,7 +1037,7 @@ def cmd_tick(argv):
 
     record_stall(manifest, ledger)
 
-    if receipt.get("outcome") == "infra_error" or returncode != 0:
+    if receipt.get("outcome") == "infra_error" or failed_run or corrupt_added:
         return EXIT_INFRA
     return EXIT_OK
 
@@ -991,23 +1103,24 @@ def cmd_status(argv):
     for manifest_path in paths:
         manifest, errors = load_manifest(manifest_path)
         if errors:
-            print(json.dumps({"manifest": str(pathlib.Path(os.path.expanduser(str(manifest_path))).resolve()),
+            print(json.dumps({"manifest": _display_path(manifest_path),
                               "error": "; ".join(errors)}))
             failed = True
             continue
         ledger = expand_ledger(manifest)
         rows, corrupt, health_rows = scan_ledger(ledger)
+        now = dt.datetime.now(dt.timezone.utc)
         state = compute_state(
-            rows, manifest.get("progress_budget_seconds"), health=manifest.get("health"),
+            rows, manifest.get("progress_budget_seconds"), now=now, health=manifest.get("health"),
             health_rows=health_rows,
         )
         record = {
             "loop": manifest["loop"],
-            "manifest": str(pathlib.Path(os.path.expanduser(str(manifest_path))).resolve()),
+            "manifest": _display_path(manifest_path),
             "archetype": manifest["archetype"],
         }
         record.update(state)
-        record.update(goal_fields(rows))
+        record.update(goal_fields(rows, now=now))
         if is_retired(manifest):
             # History stays visible, but a retired loop is not an action item.
             # healthy is JSON null even when a health SLO would have failed.
@@ -1029,18 +1142,19 @@ def cmd_validate(argv):
         path = pathlib.Path(os.path.expanduser(name))
         try:
             raw_text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             errors = [f"cannot read manifest: {exc}"]
         else:
             try:
                 parsed = json.loads(raw_text)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict) and "outcome" in parsed and "schema_version" not in parsed:
-                receipt, problem = validate_receipt(raw_text)
-                errors = [problem or "invalid receipt"] if problem or receipt is None else []
+            except ValueError as exc:
+                errors = [f"cannot read manifest: {exc}"]
             else:
-                _, errors = load_manifest(name)
+                if isinstance(parsed, dict) and "outcome" in parsed and "schema_version" not in parsed:
+                    receipt, problem = validate_receipt(raw_text)
+                    errors = [problem or "invalid receipt"] if problem or receipt is None else []
+                else:
+                    _, errors = validate_manifest_data(parsed)
         failed = failed or bool(errors)
         if as_json:
             record = {"path": name, "ok": not errors}

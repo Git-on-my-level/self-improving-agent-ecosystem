@@ -38,7 +38,7 @@ def main() -> int:
                 reasons.append(f"{field} must be boolean")
         if not isinstance(score.get("correct"), bool):
             reasons.append("score.correct must be boolean")
-        if score.get("correct") is not True:
+        elif score.get("correct") is not True:
             reasons.append("score did not pass correctness")
         if observation.get("tests_passed") is False:
             reasons.append("hard tests failed")

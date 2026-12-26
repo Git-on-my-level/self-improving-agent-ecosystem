@@ -70,7 +70,13 @@ def pack_digest(pairs: list[list[str]]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def check_relative_path(relative: pathlib.PurePosixPath) -> None:
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def check_relative_path(relative: pathlib.PurePosixPath, raw: str | None = None) -> None:
+    if raw is not None and raw != relative.as_posix():
+        raise fail(f"artifact path is not canonical: {raw}")
     parts = relative.parts
     if not parts:
         raise fail("artifact path is empty")
@@ -85,6 +91,22 @@ def check_relative_path(relative: pathlib.PurePosixPath) -> None:
             raise fail(f"artifact path contains forbidden character: {relative}")
     if relative.suffix.lower() not in ALLOWED_EXTENSIONS:
         raise fail(f"artifact extension is not allowed: {relative}")
+
+
+def _append_jsonl_line(path: pathlib.Path, line: str) -> None:
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = (line + "\n").encode("utf-8")
+    with target.open("a+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() > 0:
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                payload = b"\n" + payload
+            handle.seek(0, os.SEEK_END)
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _configure_utf8_stdio() -> None:
@@ -169,8 +191,11 @@ def load_manifest(pack_dir: pathlib.Path, findings: Findings) -> dict:
     if st.st_size > MAX_ARTIFACT_BYTES:
         raise fail(f"graft.json exceeds {MAX_ARTIFACT_BYTES} bytes")
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        manifest = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise fail(f"cannot read graft.json: {exc}")
     if not isinstance(manifest, dict):
         raise fail("graft.json must contain one JSON object")
@@ -178,10 +203,16 @@ def load_manifest(pack_dir: pathlib.Path, findings: Findings) -> dict:
     validate_schema_instance(manifest, schema, "graft.json", findings)
     if findings.errors:
         raise fail("manifest failed schema validation: " + findings.errors[0])
+    if not manifest["title"].strip():
+        raise fail("title must be nonempty")
     if len(manifest["title"]) > MAX_TITLE:
         raise fail(f"title exceeds {MAX_TITLE} characters")
+    if not manifest["description"].strip():
+        raise fail("description must be nonempty")
     if len(manifest["description"]) > MAX_DESCRIPTION:
         raise fail(f"description exceeds {MAX_DESCRIPTION} characters")
+    if not manifest["source"]["ref"].strip():
+        raise fail("source.ref must be nonempty")
     return manifest
 
 
@@ -189,7 +220,7 @@ def cross_check_artifacts(manifest: dict, pack_dir: pathlib.Path, found: list[pa
     declared: dict[str, dict] = {}
     for item in manifest["artifacts"]:
         rel = item["path"]
-        check_relative_path(pathlib.PurePosixPath(rel))
+        check_relative_path(pathlib.PurePosixPath(rel), raw=rel)
         if rel in declared:
             raise fail("manifest lists duplicate artifact paths")
         declared[rel] = item
@@ -213,10 +244,21 @@ def verify_fixtures(manifest: dict, pack_dir: pathlib.Path, artifacts: dict[str,
     fixture_paths = {
         item["path"] for item in artifacts.values() if item["kind"] == "fixture-data"
     }
+    for fixture in sorted(fixture_paths):
+        fixture_path = pack_dir / fixture
+        try:
+            json.loads(
+                fixture_path.read_text(encoding="utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise fail(f"fixture is not valid JSON ({fixture}): {exc}")
     resolved_claims: list[dict] = []
     for index, claim in enumerate(manifest["claims"]):
         if claim["kind"] not in CLAIM_KINDS:
             raise fail(f"claims[{index}].kind is not a known claim kind")
+        if not claim["statement"].strip():
+            raise fail(f"claims[{index}].statement must be nonempty")
         if len(claim["statement"]) > MAX_STATEMENT:
             raise fail(f"claims[{index}].statement exceeds {MAX_STATEMENT} characters")
         if "notes" in claim and len(claim["notes"]) > MAX_NOTES:
@@ -226,11 +268,6 @@ def verify_fixtures(manifest: dict, pack_dir: pathlib.Path, artifacts: dict[str,
                 raise fail(f"claims[{index}] references unknown artifact: {fixture}")
             if fixture not in fixture_paths:
                 raise fail(f"claims[{index}] fixture is not fixture-data: {fixture}")
-            fixture_path = pack_dir / fixture
-            try:
-                json.loads(fixture_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise fail(f"fixture is not valid JSON ({fixture}): {exc}")
         if claim["kind"] in CLAIM_KINDS_REQUIRING_FIXTURES and not claim["fixtures"]:
             raise fail(f"claims[{index}] kind {claim['kind']} requires at least one fixture")
         resolved_claims.append(dict(claim))
@@ -349,6 +386,8 @@ def run_intake(
         candidate = build_candidate(manifest, artifacts, digest, supported_claims)
         event = None
         if event_path is not None:
+            if not actor_role.strip():
+                raise fail("actor_role must be nonempty")
             now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
             event = build_event(
                 manifest, digest, candidate, ecosystem, loop, actor_role, now,
@@ -359,11 +398,9 @@ def run_intake(
             if event_findings.errors:
                 raise fail("generated event failed schema validation: " + event_findings.errors[0])
         try:
-            _atomic_write_text(out_path, json.dumps(candidate, indent=2) + "\n")
+            _atomic_write_text(out_path, json.dumps(candidate, indent=2, allow_nan=False) + "\n")
             if event_path is not None and event is not None:
-                event_path.parent.mkdir(parents=True, exist_ok=True)
-                with event_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(event) + "\n")
+                _append_jsonl_line(event_path, json.dumps(event, allow_nan=False))
         except OSError as exc:
             raise fail(f"cannot write intake output: {exc}")
     except IntakeError as exc:
