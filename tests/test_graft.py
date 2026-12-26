@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import pathlib
-import stat
 import subprocess
 import sys
 import tempfile
@@ -12,7 +11,8 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 INTAKE = ROOT / "scripts" / "graft-intake.py"
-EVENT_SCHEMA = json.loads((ROOT / "schemas" / "event.schema.json").read_text())
+INSTALL_GRAFT = ROOT / "scripts" / "install-graft.sh"
+EVENT_SCHEMA = json.loads((ROOT / "schemas" / "event.schema.json").read_text(encoding="utf-8"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from validate import Findings, validate_schema_instance  # noqa: E402
@@ -65,14 +65,16 @@ def write_pack(
         }],
     }
     manifest.update(overrides)
-    (pack / "graft.json").write_text(json.dumps(manifest, indent=2))
+    (pack / "graft.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return pack
 
 
-def run_intake(pack: pathlib.Path, out: pathlib.Path, *extra: str) -> subprocess.CompletedProcess:
+def run_intake(
+    pack: pathlib.Path, out: pathlib.Path, *extra: str, env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(INTAKE), "--pack", str(pack), "--out", str(out), *extra],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", env=env,
     )
 
 
@@ -264,7 +266,7 @@ class GraftIntakeTests(unittest.TestCase):
         self.assertTrue(by_kind["metric_delta"]["untestable"])
 
     def test_no_aggregation_or_ranking_code_exists(self) -> None:
-        source = INTAKE.read_text()
+        source = INTAKE.read_text(encoding="utf-8")
         for forbidden in (
             "attestation_count", "leaderboard", "rank(", "score(",
             "accept_count", "compute_objective",
@@ -275,6 +277,118 @@ class GraftIntakeTests(unittest.TestCase):
         pack = self.valid_pack()
         result = run_intake(pack, self.root / "candidate.json", "--event", "events.jsonl")
         self.assertEqual(result.returncode, 2)
+
+    def test_symlink_and_executable_manifest_are_rejected(self) -> None:
+        pack = self.valid_pack()
+        external = self.root / "external-graft.json"
+        external.write_text((pack / "graft.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (pack / "graft.json").unlink()
+        (pack / "graft.json").symlink_to(external)
+        res = run_intake(pack, self.root / "candidate.json")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("symlink", res.stderr)
+
+        (pack / "graft.json").unlink()
+        (pack / "graft.json").write_text(external.read_text(encoding="utf-8"), encoding="utf-8")
+        (pack / "graft.json").chmod(0o755)
+        res_exec = run_intake(pack, self.root / "candidate.json")
+        self.assertEqual(res_exec.returncode, 1)
+        self.assertIn("executable", res_exec.stderr)
+
+    def test_empty_supported_claims_fails_closed(self) -> None:
+        pack = self.valid_pack()
+        out = self.root / "candidate.json"
+        res = run_intake(pack, out, "--supported-claims", "")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        candidate = json.loads(out.read_text(encoding="utf-8"))
+        self.assertTrue(candidate["reject_by_default"])
+        self.assertTrue(all(claim["untestable"] for claim in candidate["claims"]))
+
+    def test_overlong_claim_notes_and_invalid_utf8_rejected_cleanly(self) -> None:
+        pack = write_pack(self.root, claims=[{
+            "kind": "regression_test_distinguishes",
+            "statement": "Distinguishes behavior.",
+            "fixtures": ["fixtures/baseline.json"],
+            "notes": "n" * 501,
+        }])
+        res = run_intake(pack, self.root / "candidate.json")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("notes exceeds", res.stderr)
+
+        (pack / "graft.json").write_bytes(b"\xff\xfe")
+        res_utf8 = run_intake(pack, self.root / "candidate.json")
+        self.assertEqual(res_utf8.returncode, 1)
+        self.assertNotIn("Traceback", res_utf8.stderr)
+
+    def test_failed_event_validation_writes_no_partial_candidate(self) -> None:
+        pack = self.valid_pack()
+        out = self.root / "candidate.json"
+        events = self.root / "nested" / "events.jsonl"
+        res = run_intake(
+            pack, out, "--event", str(events), "--ecosystem", "BAD NAME", "--loop", "main-loop",
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("failed schema validation", res.stderr)
+        self.assertFalse(out.exists())
+        self.assertFalse(events.exists())
+
+    def test_utf8_pack_under_c_locale(self) -> None:
+        pack = write_pack(
+            self.root,
+            title="Café — pack",
+            artifacts={
+                "SKILL.md": "# Café — Practice\n".encode("utf-8"),
+                "fixtures/baseline.json": json.dumps({"label": "café — baseline"}, ensure_ascii=False).encode("utf-8"),
+            },
+        )
+        out = self.root / "candidate.json"
+        env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0")
+        res = run_intake(pack, out, env=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(out.exists())
+
+    def test_install_graft_sh_clean_install_and_safety(self) -> None:
+        src_root = self.root / "repo-src"
+        pack = write_pack(src_root)
+        git_env = dict(os.environ, HOME=str(self.root / "home"), GIT_CONFIG_NOSYSTEM="1")
+        (self.root / "home").mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(pack)], check=True, capture_output=True, env=git_env)
+        subprocess.run(["git", "-C", str(pack), "config", "user.email", "test@example.com"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(pack), "config", "user.name", "Test"], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(pack), "add", "."], check=True, env=git_env)
+        subprocess.run(["git", "-C", str(pack), "commit", "-m", "init"], check=True, capture_output=True, env=git_env)
+        sha = subprocess.check_output(["git", "-C", str(pack), "rev-parse", "HEAD"], text=True, env=git_env).strip()
+
+        install_base = self.root / "installs"
+        install_base.mkdir()
+        dest = install_base / "example-pack"
+        proc = subprocess.run(
+            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha.upper(), "--prefix", str(dest)],
+            capture_output=True, text=True, encoding="utf-8", env=git_env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # No leftover temp dirs and no leaked .git directory in installed pack.
+        self.assertEqual([p.name for p in install_base.iterdir()], ["example-pack"])
+        self.assertFalse((dest / ".git").exists())
+        # Installed pack passes graft-intake.py cleanly.
+        intake_res = run_intake(dest, self.root / "installed-candidate.json")
+        self.assertEqual(intake_res.returncode, 0, intake_res.stderr)
+
+        # Reject escaping --subdir and dangling symlink --prefix.
+        bad_subdir = subprocess.run(
+            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha,
+             "--prefix", str(install_base / "bad"), "--subdir", "../escape"],
+            capture_output=True, text=True, encoding="utf-8", env=git_env,
+        )
+        self.assertEqual(bad_subdir.returncode, 2)
+
+        dangling = install_base / "dangling"
+        dangling.symlink_to(self.root / "does-not-exist")
+        bad_prefix = subprocess.run(
+            ["sh", str(INSTALL_GRAFT), "--repo", pack.as_uri(), "--ref", sha, "--prefix", str(dangling)],
+            capture_output=True, text=True, encoding="utf-8", env=git_env,
+        )
+        self.assertEqual(bad_prefix.returncode, 1)
 
 
 if __name__ == "__main__":

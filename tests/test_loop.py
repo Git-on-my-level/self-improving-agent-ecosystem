@@ -23,6 +23,14 @@ loop = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(loop)
 
 
+def durable_tempdir():
+    """Return a TemporaryDirectory outside ephemeral /Volumes/*scratch* volumes."""
+    base = tempfile.gettempdir()
+    if "/Volumes/" in base and "scratch" in base.lower() and os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
+        return tempfile.TemporaryDirectory(dir="/tmp")
+    return tempfile.TemporaryDirectory()
+
+
 def receipt(loop_id="test-loop", outcome="no_op", run=None, effects=None, **extra):
     payload = {
         "loop": loop_id,
@@ -49,7 +57,7 @@ def sh_quote(text):
 def echo_receipt_cmd(dirpath, body_lines, name):
     """A tick command whose script prints fixed lines (receipts already quoted)."""
     helper = dirpath / name
-    helper.write_text("#!/bin/sh\n" + "\n".join(body_lines) + "\n")
+    helper.write_text("#!/bin/sh\n" + "\n".join(body_lines) + "\n", encoding="utf-8")
     helper.chmod(0o755)
     return [str(helper)]
 
@@ -75,24 +83,26 @@ def write_manifest(dirpath, **overrides):
     }
     data.update(overrides)
     path = dirpath / "manifest.json"
-    path.write_text(json.dumps(data))
+    path.write_text(json.dumps(data), encoding="utf-8")
     return path
 
 
-def run_loop(*args, env_path=None):
+def run_loop(*args, env_path=None, extra_env=None):
     env = dict(os.environ)
     if env_path is not None:
         env["PATH"] = env_path
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, str(LOOP_PATH), *args],
-        capture_output=True, text=True, env=env,
+        capture_output=True, text=True, encoding="utf-8", env=env,
     )
 
 
 def script_cmd(dirpath, body, name="tick.sh"):
     """A tick command as a list, with an executable helper script."""
     helper = dirpath / name
-    helper.write_text(body)
+    helper.write_text(body, encoding="utf-8")
     helper.chmod(0o755)
     return [str(helper)]
 
@@ -166,10 +176,48 @@ class HelperUnitTests(unittest.TestCase):
         self.assertFalse(loop.has_effects(receipt(outcome="acted", effects=[])))
         self.assertFalse(loop.has_effects(receipt(outcome="no_op", effects=[{"ref": "x"}])))
 
+    def test_validate_receipt_rejects_falsy_nonstring_loop_and_nonfinite_effect_metric(self):
+        for bad_loop in ([], {}, False, 0, "", "   "):
+            with self.subTest(bad_loop=bad_loop):
+                got, problem = loop.validate_receipt(json.dumps(receipt(loop_id=bad_loop)))
+                self.assertIsNone(got)
+                self.assertIn("loop", problem)
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_val=bad_val):
+                got, problem = loop.validate_receipt(
+                    json.dumps(receipt(effects=[{"ref": "x", "metric_before": bad_val, "metric_after": None}]))
+                )
+                self.assertIsNone(got)
+                self.assertIn("metric_before", problem)
+        # Direct call to compute_state with unhashable loop/fingerprint must not raise TypeError.
+        malformed = receipt(outcome="acted", effects=[{"ref": "u", "fingerprint": ["bad"]}])
+        malformed["loop"] = ["bad"]
+        state = loop.compute_state([malformed], budget_seconds=3600)
+        self.assertEqual(state["effects_7d"], 0)
+
+    def test_missing_binaries_ignores_directories_on_path(self):
+        with durable_tempdir() as tmp:
+            path_dir = pathlib.Path(tmp)
+            (path_dir / "fakebin").mkdir()
+            (path_dir / "fakebin").chmod(0o755)
+            prev = os.environ.get("PATH")
+            os.environ["PATH"] = str(path_dir)
+            try:
+                self.assertEqual(loop.missing_binaries(["fakebin"]), ["fakebin"])
+                real_bin = path_dir / "realbin"
+                real_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                real_bin.chmod(0o755)
+                self.assertEqual(loop.missing_binaries(["realbin", "fakebin"]), ["fakebin"])
+            finally:
+                if prev is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = prev
+
 
 class ManifestTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
 
     def tearDown(self):
@@ -225,12 +273,25 @@ class ManifestTests(unittest.TestCase):
         _, errors = loop.load_manifest(path)
         self.assertTrue(any("command" in e for e in errors))
 
+    def test_wrong_schema_version_and_trailing_newline_loop_rejected(self):
+        path = write_manifest(self.dir, schema_version=2, loop="good-loop\n")
+        _, errors = loop.load_manifest(path)
+        self.assertTrue(any("schema_version" in e for e in errors))
+        self.assertTrue(any("loop:" in e for e in errors))
+
+    def test_symlink_into_scratch_volume_rejected(self):
+        link = self.dir / "sneaky"
+        link.symlink_to("/Volumes/scratch/fake-loop")
+        path = write_manifest(self.dir, ledger=str(link / "receipts.jsonl"))
+        _, errors = loop.load_manifest(path)
+        self.assertTrue(any("scratch" in e for e in errors))
+
 
 class TickOutcomeTests(unittest.TestCase):
     """Every outcome class, driven through `loop tick` as a subprocess."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
         self.manifest = write_manifest(self.dir)
         self.ledger = self.dir / "ledger" / "receipts.jsonl"
@@ -396,6 +457,59 @@ class TickOutcomeTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(len(self.ledger_lines()), 1)
 
+    def test_self_append_and_print_same_receipt_then_crash_rewrites_in_place(self):
+        slot = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+        payload = receipt(outcome="no_op", run=slot)
+        helper = self.dir / "both_crash.py"
+        helper.write_text(
+            "import json, pathlib, sys\n"
+            f"ledger = pathlib.Path({str(self.ledger)!r})\n"
+            "ledger.parent.mkdir(parents=True, exist_ok=True)\n"
+            f"r = {payload!r}\n"
+            "with ledger.open('a', encoding='utf-8') as f:\n"
+            "    f.write('LOOP_RECEIPT ' + json.dumps(r) + chr(10))\n"
+            "print('LOOP_RECEIPT ' + json.dumps(r))\n"
+            "sys.exit(7)\n",
+            encoding="utf-8",
+        )
+        proc = run_loop("tick", str(self.manifest), "--", sys.executable, str(helper))
+        self.assertEqual(proc.returncode, loop.EXIT_INFRA)
+        rows = self.ledger_lines()
+        self.assertEqual(len(rows), 1, "must rewrite self-appended row in place, not stack a second")
+        self.assertEqual(rows[0]["outcome"], "infra_error")
+        self.assertIn("exited 7", rows[0].get("error", ""))
+
+    def test_tick_and_status_handle_utf8_and_binary_under_c_locale(self):
+        manifest = write_manifest(
+            self.dir,
+            goal_metric="latency — café",
+            stop_rule="pause — café",
+            progress_budget_seconds=1,
+            ledger=str(self.ledger),
+        )
+        helper = self.dir / "utf8_tick.py"
+        helper.write_text(
+            "import datetime as dt, json, sys\n"
+            "sys.stdout.buffer.write(b'raw-bytes \\xff\\xfe and caf\\xc3\\xa9\\n')\n"
+            "r = {'loop': 'test-loop', 'run': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),"
+            " 'outcome': 'no_op', 'effects': [], 'reason': 'café — quiet'}\n"
+            "sys.stdout.buffer.write(('LOOP_RECEIPT ' + json.dumps(r, ensure_ascii=False) + '\\n').encode('utf-8'))\n",
+            encoding="utf-8",
+        )
+        env = {"LC_ALL": "C", "PYTHONUTF8": "0", "HOME": str(self.dir / "home")}
+        val = run_loop("validate", str(manifest), extra_env=env)
+        self.assertEqual(val.returncode, 0, val.stderr)
+        tick = subprocess.run(
+            [sys.executable, str(LOOP_PATH), "tick", str(manifest), "--", sys.executable, str(helper)],
+            capture_output=True, env={**os.environ, **env},
+        )
+        self.assertEqual(tick.returncode, 0, tick.stderr.decode("utf-8", errors="replace"))
+        self.assertIn(b"LOOP_STALLED", tick.stdout)
+        status = run_loop("status", str(manifest), extra_env=env)
+        self.assertEqual(status.returncode, 0, status.stderr)
+        rec = json.loads(status.stdout.strip().splitlines()[0])
+        self.assertEqual(rec["last_reason"], "café — quiet")
+
     def test_nonzero_exit_with_valid_receipt_is_infra_error(self):
         cmd = echo_receipt_cmd(self.dir, [receipt_echo_line(outcome="no_op"), "exit 3"], "t.sh")
         proc = run_loop("tick", str(self.manifest), "--", *cmd)
@@ -498,7 +612,7 @@ class TickOutcomeTests(unittest.TestCase):
 
 class StallTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
         self.ledger = self.dir / "ledger" / "receipts.jsonl"
 
@@ -599,7 +713,7 @@ class StallTests(unittest.TestCase):
 
 class StatusTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
         self.ledger = self.dir / "ledger" / "receipts.jsonl"
 
@@ -645,17 +759,25 @@ class StatusTests(unittest.TestCase):
 
     def test_validate_reports_bad_manifest(self):
         bad = self.dir / "bad.json"
-        bad.write_text(json.dumps({"schema_version": 1}))
+        bad.write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
         proc = run_loop("validate", str(bad))
         self.assertEqual(proc.returncode, 1)
         proc2 = run_loop("validate", str(write_manifest(self.dir, loop="good-loop")))
         self.assertEqual(proc2.returncode, 0)
         self.assertIn("ok", proc2.stdout)
 
+    def test_status_expands_tilde_in_error_path(self):
+        fake_home = self.dir / "home"
+        fake_home.mkdir()
+        proc = run_loop("status", "~/missing.json", extra_env={"HOME": str(fake_home)})
+        self.assertEqual(proc.returncode, 1)
+        record = json.loads(proc.stdout.strip())
+        self.assertEqual(record["manifest"], str((fake_home / "missing.json").resolve()))
+
 
 class LedgerReaderTests(unittest.TestCase):
     def test_reads_bare_json_rows_and_skips_corrupt(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with durable_tempdir() as tmp:
             path = pathlib.Path(tmp) / "l.jsonl"
             good = receipt(outcome="no_op")
             path.write_text("\n".join([
@@ -664,10 +786,23 @@ class LedgerReaderTests(unittest.TestCase):
                 json.dumps({"loop": "x", "run": "2026-10-13T00:00:00+00:00", "outcome": "acted",
                             "effects": [{"ref": "u"}], "preflight": {}}),
                 "",
-            ]))
+            ]), encoding="utf-8")
             rows, corrupt = loop.read_ledger(path)
             self.assertEqual(len(rows), 2)
             self.assertEqual(corrupt, 1)
+
+    def test_corrupt_utf8_ledger_line_is_counted_and_fails_health_closed(self):
+        with durable_tempdir() as tmp:
+            path = pathlib.Path(tmp) / "bad-utf8.jsonl"
+            good = receipt(outcome="measured", effects=[], metrics={"canary_ok": 1})
+            path.write_bytes((loop.RECEIPT_PREFIX + json.dumps(good) + "\n").encode("utf-8") + b"\xff\xfe\n")
+            rows, corrupt, health_rows = loop.scan_ledger(path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(corrupt, 1)
+            self.assertIsNone(health_rows[-1])
+            state = loop.compute_state(rows, None, health=HEALTH, health_rows=health_rows)
+            self.assertFalse(state["healthy"])
+            self.assertTrue(state["stalled"])
 
     def test_missing_ledger_is_empty(self):
         rows, corrupt = loop.read_ledger(pathlib.Path("/nonexistent/receipts.jsonl"))
@@ -684,7 +819,7 @@ HEALTH = {
 
 class HealthSloTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
         self.ledger = self.dir / "ledger" / "receipts.jsonl"
         self.now = dt.datetime.now(dt.timezone.utc)
@@ -1101,7 +1236,7 @@ class CorrectionEffectTests(unittest.TestCase):
 
 class RetiredLoopTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
         self.ledger = self.dir / "ledger" / "receipts.jsonl"
 
@@ -1171,7 +1306,7 @@ class RetiredLoopTests(unittest.TestCase):
 
 class GoalFieldTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
         self.ledger = self.dir / "ledger" / "receipts.jsonl"
 
@@ -1306,7 +1441,7 @@ class GoalFieldTests(unittest.TestCase):
 
 class CliHelpAndUsageTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = durable_tempdir()
         self.dir = pathlib.Path(self.tmp.name)
         self.marker = self.dir / "ran"
         self.cmd = script_cmd(

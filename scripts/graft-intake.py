@@ -22,9 +22,11 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import pathlib
 import stat
 import sys
+import tempfile
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -39,6 +41,7 @@ MAX_ARTIFACTS = 64
 MAX_TITLE = 120
 MAX_DESCRIPTION = 1000
 MAX_STATEMENT = 500
+MAX_NOTES = 500
 CLAIM_KINDS = {
     "regression_test_distinguishes", "metric_delta", "invariant_documentation",
 }
@@ -84,47 +87,86 @@ def check_relative_path(relative: pathlib.PurePosixPath) -> None:
         raise fail(f"artifact extension is not allowed: {relative}")
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _atomic_write_text(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def scan_pack_files(pack_dir: pathlib.Path) -> list[pathlib.Path]:
     found: list[pathlib.Path] = []
+    total = 0
     for path in sorted(pack_dir.rglob("*")):
         relative = pathlib.PurePosixPath(path.relative_to(pack_dir).as_posix())
-        if path.is_file() and relative.as_posix() == "graft.json":
-            continue  # the manifest itself is not a pack artifact
-        if path.is_symlink():
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            raise fail(f"cannot stat {relative}: {exc}")
+        if stat.S_ISLNK(st.st_mode):
             raise fail(f"symlink is not allowed: {relative}")
-        if path.is_dir():
+        if stat.S_ISREG(st.st_mode) and relative.as_posix() == "graft.json":
+            continue  # the manifest itself is not a pack artifact
+        if stat.S_ISDIR(st.st_mode):
             if path.name.startswith("."):
                 raise fail(f"hidden directory is not allowed: {relative}")
             continue
-        if not path.is_file():
+        if not stat.S_ISREG(st.st_mode):
             raise fail(f"artifact is not a regular file: {relative}")
         check_relative_path(relative)
-        mode = path.stat().st_mode
-        if mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+        if st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
             raise fail(f"executable artifact is not allowed: {relative}")
-        size = path.stat().st_size
-        if size > MAX_ARTIFACT_BYTES:
+        if st.st_size > MAX_ARTIFACT_BYTES:
             raise fail(f"artifact exceeds {MAX_ARTIFACT_BYTES} bytes: {relative}")
         found.append(path)
         if len(found) > MAX_ARTIFACTS:
             raise fail(f"pack exceeds {MAX_ARTIFACTS} artifacts")
-    total = sum(path.stat().st_size for path in found)
-    if total > MAX_TOTAL_BYTES:
-        raise fail(f"pack exceeds {MAX_TOTAL_BYTES} total bytes")
+        total += st.st_size
+        if total > MAX_TOTAL_BYTES:
+            raise fail(f"pack exceeds {MAX_TOTAL_BYTES} total bytes")
     return found
 
 
 def load_manifest(pack_dir: pathlib.Path, findings: Findings) -> dict:
     manifest_path = pack_dir / "graft.json"
     try:
-        manifest = json.loads(manifest_path.read_text())
+        st = manifest_path.lstat()
     except FileNotFoundError:
         raise fail("missing graft.json manifest")
-    except (OSError, json.JSONDecodeError) as exc:
+    except OSError as exc:
+        raise fail(f"cannot read graft.json: {exc}")
+    if stat.S_ISLNK(st.st_mode):
+        raise fail("symlink is not allowed: graft.json")
+    if not stat.S_ISREG(st.st_mode):
+        raise fail("graft.json is not a regular file")
+    if st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
+        raise fail("executable artifact is not allowed: graft.json")
+    if st.st_size > MAX_ARTIFACT_BYTES:
+        raise fail(f"graft.json exceeds {MAX_ARTIFACT_BYTES} bytes")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise fail(f"cannot read graft.json: {exc}")
     if not isinstance(manifest, dict):
         raise fail("graft.json must contain one JSON object")
-    schema = json.loads((REPO_ROOT / "schemas" / "graft.schema.json").read_text())
+    schema = json.loads((REPO_ROOT / "schemas" / "graft.schema.json").read_text(encoding="utf-8"))
     validate_schema_instance(manifest, schema, "graft.json", findings)
     if findings.errors:
         raise fail("manifest failed schema validation: " + findings.errors[0])
@@ -136,9 +178,13 @@ def load_manifest(pack_dir: pathlib.Path, findings: Findings) -> dict:
 
 
 def cross_check_artifacts(manifest: dict, pack_dir: pathlib.Path, found: list[pathlib.Path]) -> dict[str, dict]:
-    declared = {item["path"]: item for item in manifest["artifacts"]}
-    if len(declared) != len(manifest["artifacts"]):
-        raise fail("manifest lists duplicate artifact paths")
+    declared: dict[str, dict] = {}
+    for item in manifest["artifacts"]:
+        rel = item["path"]
+        check_relative_path(pathlib.PurePosixPath(rel))
+        if rel in declared:
+            raise fail("manifest lists duplicate artifact paths")
+        declared[rel] = item
     actual = {
         path.relative_to(pack_dir).as_posix(): path for path in found
     }
@@ -150,7 +196,7 @@ def cross_check_artifacts(manifest: dict, pack_dir: pathlib.Path, found: list[pa
         raise fail(f"manifest lists artifacts that are absent: {missing[0]}")
     for relative, item in declared.items():
         path = actual[relative]
-        if int(item["bytes"]) != path.stat().st_size:
+        if int(item["bytes"]) != path.lstat().st_size:
             raise fail(f"artifact size does not match manifest: {relative}")
     return declared
 
@@ -165,6 +211,8 @@ def verify_fixtures(manifest: dict, pack_dir: pathlib.Path, artifacts: dict[str,
             raise fail(f"claims[{index}].kind is not a known claim kind")
         if len(claim["statement"]) > MAX_STATEMENT:
             raise fail(f"claims[{index}].statement exceeds {MAX_STATEMENT} characters")
+        if "notes" in claim and len(claim["notes"]) > MAX_NOTES:
+            raise fail(f"claims[{index}].notes exceeds {MAX_NOTES} characters")
         for fixture in claim["fixtures"]:
             if fixture not in artifacts:
                 raise fail(f"claims[{index}] references unknown artifact: {fixture}")
@@ -172,8 +220,8 @@ def verify_fixtures(manifest: dict, pack_dir: pathlib.Path, artifacts: dict[str,
                 raise fail(f"claims[{index}] fixture is not fixture-data: {fixture}")
             fixture_path = pack_dir / fixture
             try:
-                json.loads(fixture_path.read_text())
-            except (OSError, json.JSONDecodeError) as exc:
+                json.loads(fixture_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise fail(f"fixture is not valid JSON ({fixture}): {exc}")
         if claim["kind"] in CLAIM_KINDS_REQUIRING_FIXTURES and not claim["fixtures"]:
             raise fail(f"claims[{index}] kind {claim['kind']} requires at least one fixture")
@@ -183,7 +231,6 @@ def verify_fixtures(manifest: dict, pack_dir: pathlib.Path, artifacts: dict[str,
 
 def build_candidate(
     manifest: dict,
-    pack_dir: pathlib.Path,
     artifacts: dict[str, dict],
     digest: str,
     supported_claims: set[str] | None,
@@ -291,21 +338,26 @@ def run_intake(
         resolved_claims = verify_fixtures(manifest, pack_dir, artifacts)
         manifest = dict(manifest)
         manifest["claims"] = resolved_claims
-        candidate = build_candidate(manifest, pack_dir, artifacts, digest, supported_claims)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(candidate, indent=2) + "\n")
+        candidate = build_candidate(manifest, artifacts, digest, supported_claims)
+        event = None
         if event_path is not None:
             now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
             event = build_event(
                 manifest, digest, candidate, ecosystem, loop, actor_role, now,
             )
-            event_schema = json.loads((REPO_ROOT / "schemas" / "event.schema.json").read_text())
+            event_schema = json.loads((REPO_ROOT / "schemas" / "event.schema.json").read_text(encoding="utf-8"))
             event_findings = Findings()
             validate_schema_instance(event, event_schema, "event", event_findings)
             if event_findings.errors:
                 raise fail("generated event failed schema validation: " + event_findings.errors[0])
-            with event_path.open("a") as handle:
-                handle.write(json.dumps(event) + "\n")
+        try:
+            _atomic_write_text(out_path, json.dumps(candidate, indent=2) + "\n")
+            if event_path is not None and event is not None:
+                event_path.parent.mkdir(parents=True, exist_ok=True)
+                with event_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(event) + "\n")
+        except OSError as exc:
+            raise fail(f"cannot write intake output: {exc}")
     except IntakeError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -325,6 +377,7 @@ def run_intake(
 
 
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pack", type=pathlib.Path, required=True, help="graft pack directory")
     parser.add_argument("--out", type=pathlib.Path, required=True, help="candidate JSON output path")
@@ -340,7 +393,7 @@ def main() -> int:
     if (args.event is not None) and (not args.ecosystem or not args.loop):
         parser.error("--event requires --ecosystem and --loop")
     supported = None
-    if args.supported_claims:
+    if args.supported_claims is not None:
         supported = {item.strip() for item in args.supported_claims.split(",") if item.strip()}
     return run_intake(
         pack_dir=args.pack.resolve(),

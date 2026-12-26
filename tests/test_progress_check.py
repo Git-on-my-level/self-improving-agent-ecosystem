@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -24,17 +25,21 @@ class ProgressCheckTests(unittest.TestCase):
         self.addCleanup(handle.cleanup)
         return pathlib.Path(handle.name)
 
-    def run_check(self, events: list[dict], budget: int | None = 86400) -> subprocess.CompletedProcess:
+    def run_check(
+        self, events: list[dict], budget: object = 86400, *extra: str, env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
         tmp = self.tempdir()
-        manifest = json.loads((ROOT / "templates" / "ecosystem.json").read_text())
+        manifest = json.loads((ROOT / "templates" / "ecosystem.json").read_text(encoding="utf-8"))
         if budget is None:
             manifest["loops"][0].pop("progress_budget_seconds", None)
         else:
             manifest["loops"][0]["progress_budget_seconds"] = budget
-        (tmp / "ecosystem.json").write_text(json.dumps(manifest))
-        (tmp / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
-        return subprocess.run([sys.executable, str(CHECK), str(tmp / "ecosystem.json"), "--now", NOW],
-                              text=True, capture_output=True)
+        (tmp / "ecosystem.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (tmp / "events.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in events), encoding="utf-8")
+        return subprocess.run(
+            [sys.executable, str(CHECK), str(tmp / "ecosystem.json"), "--now", NOW, *extra],
+            text=True, encoding="utf-8", capture_output=True, env=env,
+        )
 
     def test_recent_accept_is_healthy(self) -> None:
         result = self.run_check([event("e1", "candidate_accepted", "2026-01-09T12:00:00Z")])
@@ -66,10 +71,38 @@ class ProgressCheckTests(unittest.TestCase):
 
     def test_unreadable_events_is_an_error(self) -> None:
         tmp = self.tempdir()
-        (tmp / "ecosystem.json").write_text((ROOT / "templates" / "ecosystem.json").read_text())
-        result = subprocess.run([sys.executable, str(CHECK), str(tmp / "ecosystem.json")],
-                                text=True, capture_output=True)
+        (tmp / "ecosystem.json").write_text((ROOT / "templates" / "ecosystem.json").read_text(encoding="utf-8"), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(CHECK), str(tmp / "ecosystem.json")],
+            text=True, encoding="utf-8", capture_output=True,
+        )
         self.assertEqual(result.returncode, 2)
+
+    def test_utf8_and_json_under_c_locale(self) -> None:
+        env = dict(os.environ, LC_ALL="C", PYTHONUTF8="0")
+        ev = event("e1", "candidate_accepted", "2026-01-09T12:00:00z")
+        ev["result"]["reason"] = "café — accepted"
+        result = self.run_check([ev], 86400, "--json", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout.strip())
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["budget_seconds"], 86400)
+
+    def test_invalid_budget_and_malformed_manifest_exit_2_cleanly(self) -> None:
+        for bad_budget in (0, -10, True, "fast"):
+            with self.subTest(bad_budget=bad_budget):
+                result = self.run_check([], budget=bad_budget)
+                self.assertEqual(result.returncode, 2)
+                self.assertNotIn("Traceback", result.stderr)
+        tmp = self.tempdir()
+        (tmp / "ecosystem.json").write_text(json.dumps({"loops": "not-a-list"}), encoding="utf-8")
+        (tmp / "events.jsonl").write_text("", encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, str(CHECK), str(tmp / "ecosystem.json")],
+            text=True, encoding="utf-8", capture_output=True,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertNotIn("Traceback", res.stderr)
 
 
 if __name__ == "__main__":

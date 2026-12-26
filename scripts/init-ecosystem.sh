@@ -10,15 +10,23 @@ target=$1
 name=$2
 profile=${3:-project}
 case "$profile" in local|project|live) ;; *) echo "profile must be local, project, or live" >&2; exit 2;; esac
-printf '%s\n' "$name" | grep -Eq '^[a-z][a-z0-9-]{1,62}$' || {
+if [ "$(printf '%s\n' "$name" | wc -l | tr -d ' ')" -ne 1 ] || ! printf '%s\n' "$name" | LC_ALL=C grep -Eq '^[a-z][a-z0-9-]{1,62}$'; then
   echo "ecosystem name must be lowercase kebab-case" >&2
   exit 2
-}
+fi
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(dirname "$script_dir")
 
-if [ -e "$target" ] && [ "$(find "$target" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')" -ne 0 ]; then
+if [ -L "$target" ] && [ ! -d "$target" ]; then
+  echo "refusing to write into non-directory target: $target" >&2
+  exit 1
+fi
+if [ -e "$target" ] && [ ! -d "$target" ]; then
+  echo "refusing to write into non-directory target: $target" >&2
+  exit 1
+fi
+if [ -d "$target" ] && [ "$(find "$target" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')" -ne 0 ]; then
   echo "refusing to write into non-empty target: $target" >&2
   exit 1
 fi
@@ -30,9 +38,9 @@ for file in ecosystem.json policy.json events.jsonl README.md MISSION.md; do
   sed "s/__ECOSYSTEM_NAME__/$name/g" "$repo_root/templates/$file" > "$target/$file"
 done
 python3 - "$target/ecosystem.json" "$profile" <<'PY'
-import json, pathlib, sys
+import json, os, pathlib, sys, tempfile
 path = pathlib.Path(sys.argv[1]); profile = sys.argv[2]
-data = json.loads(path.read_text()); data["profile"] = profile
+data = json.loads(path.read_text(encoding="utf-8")); data["profile"] = profile
 if profile == "local":
     data["state"].pop("offsite_backup", None)
     data["health"]["deadman"] = "local-process-only"
@@ -40,7 +48,19 @@ elif profile == "live":
     # Keep explicit fail-closed placeholders so validation forces operators to replace them.
     data["state"]["offsite_backup"] = "declare-before-unattended-use"
     data["health"]["deadman"] = "declare-external-observer-before-unattended-use"
-path.write_text(json.dumps(data, indent=2) + "\n")
+fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(data, indent=2) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_name, path)
+except BaseException:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 PY
 cp "$repo_root/examples/controlled-outcome/score.py" "$target/evaluators/score.py"
 cp "$repo_root/examples/controlled-outcome/verify.py" "$target/evaluators/verify.py"
